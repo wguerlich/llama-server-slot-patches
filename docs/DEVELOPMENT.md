@@ -3,7 +3,7 @@
 ## Layout
 
 ```
-patches/upstream-a55c16e/     the series, one file per patch
+patches/upstream-32bdc3a/     the series, one file per patch
 scripts/apply.sh               apply, with a dry run against a copy first
 scripts/verify.sh              report which parts are present in a tree
 scripts/hunks.py               split a diff, drop hunks, write it back
@@ -32,8 +32,8 @@ plus two additions: `tools/server/server-analyzer.h` (the hint channel) and
 ## Applying and checking
 
 ```bash
-scripts/apply.sh upstream-a55c16e /path/to/llama.cpp        # all three
-scripts/apply.sh upstream-a55c16e /path/to/llama.cpp 02     # only 01 and 02
+scripts/apply.sh upstream-32bdc3a /path/to/llama.cpp        # all three
+scripts/apply.sh upstream-32bdc3a /path/to/llama.cpp 02     # only 01 and 02
 scripts/verify.sh /path/to/llama.cpp
 ```
 
@@ -89,8 +89,8 @@ The working method is to carry the tree, not the diff:
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp work && cd work
-git checkout a55c16e
-../scripts/apply.sh upstream-a55c16e .
+git checkout 32bdc3a
+../scripts/apply.sh upstream-32bdc3a .
 git add -A && git commit -m "patched base"
 git rebase <newer-commit>                    # resolve there, where you have context
 ```
@@ -104,12 +104,26 @@ upstream fix inside a patch's insertion when the two touch neighbouring lines; t
 rebase onto `a55c16e` lost upstream's "leave a busy pinned slot untouched" that way, and only
 that check found it.
 
-Then regenerate the series against the new base:
+The 2026-11 rebase onto `32bdc3a` met upstream's reference-counted checkpoints (#30137):
+`server_prompt::checkpoints` now holds `std::shared_ptr<const common_prompt_checkpoint>`, and
+the RAM tier shares a slot's checkpoints instead of copying them. The series never changes a
+checkpoint after it is written, so the port itself was mechanical — dereference, and build each
+one through `make_shared`. What changed is ownership: a checkpoint handed to the RAM tier or to
+the disk writer lives as long as any of them still holds it, and it is no longer a second copy.
+The writer's bound of one state in flight still holds; it now holds references.
+
+Then regenerate the series against the new base. The simplest way is to carry the stages as a
+stack of commits on the old base — stage 1 = 01, stage 2 = 01+02, then the full tree — and
+rebase the stack:
 
 ```bash
-git diff <newer-commit> -- src/llama-kv-cache.cpp > 01-kv-pool-placement.patch
-# 02 and 03 are per-hunk selections of the server diff - see hunks.py below
+git diff <newer-commit> stage1 > 01-kv-pool-placement.patch
+git diff stage1 stage2         > 02-scheduler-decode-priority.patch
+git diff stage2 full           > 03-slot-management.patch
+# strip the git headers (diff --git, index, mode lines, @@ context) to keep the plain format
 ```
+
+`hunks.py` (below) does the same as a per-hunk selection of one combined diff.
 
 Verify the regenerated series reproduces the tree bit for bit:
 

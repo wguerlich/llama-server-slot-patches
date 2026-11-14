@@ -1,6 +1,6 @@
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -1029,6 +1029,17 @@
+@@ -1058,6 +1058,17 @@
              head_cur = 0;
          }
  
@@ -18,7 +18,7 @@
          if (n_tokens > cells.size()) {
              LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
              return { };
-@@ -2444,11 +2455,46 @@
+@@ -2603,11 +2614,46 @@
                  }
              }
          } else {
@@ -37,7 +37,7 @@
 +            const uint32_t head_prev = v_heads[strm];
 +            v_heads[strm] = 0;
              sinfo = find_slot(ubatch, false);
-             if (sinfo.empty()) {
++            if (sinfo.empty()) {
 +                v_heads[strm] = head_prev;
 +                sinfo = find_slot(ubatch, false);
 +            }
@@ -47,7 +47,7 @@
 +                // because each stream cell keeps its own destination and pos via apply_ubatch.
 +                std::reverse(sinfo.idxs[0].begin(), sinfo.idxs[0].end());
 +            }
-+            if (sinfo.empty()) {
+             if (sinfo.empty()) {
                  LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                  return false;
              }

@@ -527,6 +527,28 @@ The vision test, same images, after a restart — the previous production build 
 The old dump wrote only the states its guess picked; the file now holds the end of generation
 and every checkpoint, and the prompt decides.
 
+## Rebase onto master `32bdc3a` (2026-11-14)
+
+Three weeks of master, 492 commits. The one that touched the series is #30137: a prompt's
+checkpoints are now `shared_ptr<const common_prompt_checkpoint>`, shared between the slot and the
+RAM tier instead of copied. The series never changes a checkpoint once written, so the port was
+mechanical — with one exception the regression found: the disk loader *moved* the checkpoints it
+takes over out of the file's entry, and a moved-from `shared_ptr` is null where a moved-from value
+had been an empty checkpoint of size 0. The entry was read again for the log line after the move,
+`common_prompt_checkpoint::size()` ran on a null pointer, and every restore from disk crashed the
+server (segfault, three of three in `vision-test.py`, `tier-test.py` likewise). It shares them now.
+
+After the fix, on Qwen 3.8 27B, the same tests as for the tiers above:
+
+| test | result |
+|---|---|
+| `vision-test.py` | 0 findings — 905 of 923 and 3 786 of 3 804 tokens restored after a restart, 18 recomputed |
+| `tier-test.py` | 0 findings — refused → disk 1 261 / 1 289; RAM 1 261 / 1 289; written back 1 234 / 1 262; shutdown 1 234 / 1 261 and 1 288 / 1 318 |
+| test bed (native / preserve / last-query) | 5 / 3 / 3 findings — the same as on `a55c16e`; the cases were written for a 0.5B model |
+
+The cascade 01, 01+02, 01+02+03 applies to a pristine `32bdc3a` and every step compiles; the
+regenerated series reproduces the reference tree bit for bit.
+
 ## Reproducing any of this
 
 Every number above comes from `--telemetry-file`. Turn it on, run your own traffic, and

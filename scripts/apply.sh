@@ -3,7 +3,7 @@
 #
 #   apply.sh <variant> <tree> [up-to-number]
 #
-#   variant       : directory name under patches/, e.g. upstream-a55c16e
+#   variant       : directory name under patches/, e.g. upstream-32bdc3a
 #   tree          : path to a llama.cpp source tree
 #   up-to-number  : optional, e.g. 02 -> apply only 01..02
 #

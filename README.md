@@ -159,7 +159,9 @@ sequence, every checkpoint the slot held, the draft's speculative state, and the
 *session* — conversation class, what the probe learned about this harness, positions a hint
 pinned, the length of the last prompt (which is how the next turn is recognised). A RAM-cache
 entry and a snapshot file are field for field the same `server_prompt_cache_state`, so moving
-one down is a copy, not a re-computation.
+one down is a copy, not a re-computation. The checkpoints are not even copied: upstream made
+them immutable and reference-counted (#30137), so the RAM tier and the disk writer hold the
+very objects the slot held.
 
 - **L1 → L2.** Every path that takes a slot's content — eviction, garbage collection,
   `--cache-idle-slots`, a child task overwriting the slot — hands it to the RAM tier. Only if
@@ -412,15 +414,15 @@ and switch those two parts off by themselves. The price of separate streams is t
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout a55c16e              # current master when the series was last rebased; newer usually works
-../llama-server-slot-patches/scripts/apply.sh upstream-a55c16e .
+git checkout 32bdc3a              # current master when the series was last rebased; newer usually works
+../llama-server-slot-patches/scripts/apply.sh upstream-32bdc3a .
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target llama-server -j
 ```
 
 Nothing changes until you set a flag. A starting configuration and the switch for every
 individual part are in the [RUNBOOK](RUNBOOK.md).
 
-Verified against `ggml-org/llama.cpp` master at `a55c16e` (2026-10-25): the cascade applies
+Verified against `ggml-org/llama.cpp` master at `32bdc3a` (2026-11-14): the cascade applies
 to a clean tree with zero failed hunks, every step compiles on its own, and the end state is
 bit-identical to the reference tree. **The series follows current master only** — when
 master moves too far for it to apply, it is rebased; older bases are not maintained in
@@ -432,7 +434,7 @@ parallel.
 |---|---|---|
 | `01-kv-pool-placement` | 67 | yes |
 | `02-scheduler-decode-priority` | 143 | yes |
-| `03-slot-management` | 8335 | needs 02 |
+| `03-slot-management` | 8400 | needs 02 |
 
 **01 — fill the pool from the bottom.** `find_slot` resets the head to 0 as soon as the
 pool has holes, and the restore path fills from the front instead of insisting on a
