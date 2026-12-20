@@ -10,7 +10,8 @@ flags behaves exactly like upstream.
 **Nothing changes on the client side.** No API additions, no configuration in your harness.
 Existing clients keep sending the same requests; the server works out on its own which
 prefixes are worth keeping and where a conversation will resume. A harness that *wants* to
-say more can — see the hint channel below — but nothing requires it.
+say more can — see the hint channel below — and an Anthropic client already does: its
+`cache_control` breakpoints are honoured. Nothing requires either.
 
 ## 🧩 Features
 
@@ -53,6 +54,17 @@ Markers are stripped before the template ever sees them, so **the model never re
 and a harness with the channel renders byte-identically to one without**. Measured on the
 harness this exists for — the whole history wrapped into one message: **168 tokens
 recomputed over three follow-up turns without it, 0 with a single `ckpt` marker.**
+
+**🔖 Anthropic `cache_control`, honoured.** On `/v1/messages` a `cache_control` breakpoint is
+a hint the client already sends — no activation, no secret, nothing stripped. Without a `ttl`
+or with `5m` it pins a checkpoint in the slot; with `1h` it writes a snapshot file, or a
+checkpoint when the position is below `--snapshot-min-tokens` or there is no `--snapshot-path`.
+A breakpoint on the system prompt or the tools lands where two conversations behind the same
+preamble part. `usage` reports `cache_read_input_tokens` and `cache_creation_input_tokens`,
+in `message_start` too when streaming. On a CPU-only box with Qwen4 35B-A3B, a 1h breakpoint
+behind a 900-token system prompt lets a new conversation, in either slot, **load that state in
+32–42 ms** where prefilling it at the box's 50 tokens/s takes about 18 s. The mapping is in
+the [RUNBOOK](RUNBOOK.md#anthropic-cache_control).
 
 **⚡ Decode priority under load.** A long prefill does not starve everything else. While
 any slot is generating — or a smaller prefill is waiting — prefills above a threshold
@@ -159,31 +171,36 @@ sequence, every checkpoint the slot held, the draft's speculative state, and the
 *session* — conversation class, what the probe learned about this harness, positions a hint
 pinned, the length of the last prompt (which is how the next turn is recognised). A RAM-cache
 entry and a snapshot file are field for field the same `server_prompt_cache_state`, so moving
-one down is a copy, not a re-computation. The checkpoints are not even copied: upstream made
-them immutable and reference-counted (#30137), so the RAM tier and the disk writer hold the
-very objects the slot held.
+one down is a copy, not a re-computation. The checkpoints are not even copied: upstream's are
+immutable and reference-counted, so the RAM tier and the disk writer hold the very objects the
+slot held.
 
 - **L1 → L2.** Every path that takes a slot's content — eviction, garbage collection,
   `--cache-idle-slots`, a child task overwriting the slot — hands it to the RAM tier. Only if
   there is none, or it refuses the entry (larger than its whole limit), does it go to disk
   directly.
-- **L2 → L3, write-back.** When the RAM tier makes room it used to drop its oldest entry. Now
-  that entry is written to disk as it is. A one-shot (no assistant turn in its prompt) is not
+- **L2 → L3, write-back.** When the RAM tier makes room, its oldest entry is written to disk
+  as it is. A one-shot (no assistant turn in its prompt) is not
   worth a file, the same rule the slot dump applies.
 - **Shutdown and sleep.** The slots go to disk directly, and so does everything the RAM tier
-  holds — it dies with the process. Before, a restart lost every conversation parked in RAM,
-  and with `--cache-idle-slots` that is nearly all of them.
+  holds — it dies with the process, and with `--cache-idle-slots` it holds nearly every
+  conversation.
 
-Writing is pure I/O now, so it runs on a **background thread**: the server loop copies the
+**The way back.** A slot taking a new conversation loads the deepest file that is a prefix of
+the prompt when it reaches further than what the slot already holds. A slot continuing its own
+conversation loads one only when it reaches at least `--snapshot-min-gap` tokens further — when
+the slot has no checkpoint near where the prompt changed — and keeps its own session.
+
+Writing is pure I/O, so it runs on a **background thread**: the server loop copies the
 state out and goes on. At most one state is in the writer's hands at a time — the next copy
 waits until the previous file is written — so the host never holds more than one extra
 state. A file is in the index from the moment it is handed over; a lookup that wants it
 before it is complete waits for it.
 
-**Upstream's default is `--cache-ram 8192`.** Every installation that does not set it to 0
-runs both tiers. Before this series version, that meant a conversation could leave the
-hierarchy without ever reaching the disk, and a conversation the RAM tier restored was
-discarded on the spot (issue #1).
+**Upstream's default is `--cache-ram 8192`**, so every installation that does not set it to 0
+runs both lower tiers. With `--cache-ram 0` the disk sits directly behind the slots. Upstream's
+own disk cache, `--cache-disk`, does not know these files: with both set, the server warns and
+drops `--cache-disk`.
 
 ### File format 5
 
@@ -200,15 +217,14 @@ blob session
 Every entry point is a name in the index — the hash of that prefix plus its length — so the
 lookup is unchanged: it finds the deepest name that is a prefix of the prompt, whichever
 file it leads into. **Entering a file below its end is the roll-back the live slot does
-anyway**: load the checkpoint's partial state, truncate behind it. Format 4 did that roll-back
-*before* writing — one full-state file per position, computed on the GPU while the server
-waited, and the slot was unusable afterwards. Doing it at load time costs nothing extra (the
-full state is read either way, give or take the tokens of one answer), keeps the slot intact,
-and needs no GPU to write. Format-4 files are still read.
+anyway**: load the checkpoint's partial state, truncate behind it. Rolling back at load time
+rather than before writing costs nothing extra (the full state is read either way, give or take
+the tokens of one answer), keeps the slot intact, and needs no GPU to write. Files in format 4
+are read as well.
 
 Which position the next turn comes back to — the end for a pure append, the newest
 checkpoint when the template strips the reasoning, an older one when it keeps only the last,
-a position a hint pinned — is no longer guessed when the file is written. The prompt decides,
+a position a hint pinned — is not guessed when the file is written. The prompt decides,
 at lookup.
 
 ## 🎯 How the probe decides
@@ -286,17 +302,16 @@ depends on what follows it.
 assistant turn is the harness's current statement about where it resumes: it gets its
 checkpoint or file, rolling back within `--snap-hint-max-reprefill` if the prefill has passed
 the position, and it wins over the mid-prompt rule that otherwise places checkpoints only at
-user-message starts and near the prompt end (measured: a `ckpt at=user-1` 4000 tokens before
-the end got "stop planned" and no checkpoint, until it did). A marker **carried along in
-history** is exactly that — history. It keeps a checkpoint that still exists alive, softly,
-so a fork back to that turn stays cheap, and it is the first thing the cap takes after
-ordinary anchors; it never buys a position back. Measured with the two conflated: four turns
-of history-carried markers under a cap of 3 re-pinned every old position, the cap evicted
-them as PINNED, and the next turn rolled back 82 tokens to re-create a checkpoint nobody was
-going to resume at. `ckpt at=agent` with nothing generated yet is a statement about the end
+user-message starts and near the prompt end. A marker **carried along in history** is exactly
+that — history. It keeps a checkpoint that still exists alive, softly, so a fork back to that
+turn stays cheap, and it is the first thing the cap takes after ordinary anchors; it never
+buys a position back. Treating it as live would be expensive: measured with four turns of
+history-carried markers under a cap of 3, every old position is re-pinned, the cap evicts them
+as PINNED, and the next turn rolls back 82 tokens to re-create a checkpoint nobody is going to
+resume at. `ckpt at=agent` with nothing generated yet is a statement about the end
 of this answer: the live state already sits there, so nothing is written — but the eviction
 dump keeps that state, whatever the probe computed. (`snap at=agent` writes the file when
-generation ends, as before.)
+generation ends.)
 
 **A hint behind the prefill is fetched back, from RAM or from disk.** When the position a hint
 names lies before where the prefill would start — the slot matched further than the hint, or a
@@ -307,13 +322,14 @@ it" case. On a model whose memory supports partial removal there is no state to 
 `seq_rm` truncates to the position exactly, which beats both.
 
 The disk half matters more than it sounds: a restore drops the checkpoints above the restored
-position, and a fresh slot has none below it either, so **every slot that came from a snapshot**
-used to have no way back and its hint was dropped. Measured on an iSWA model: a hint 134 tokens
-behind a snapshot-restored prefill, no checkpoint anywhere — `rolled back 374 -> 240 for a hint
-at 240, off the SSD`, landing exactly on the position. The deeper source wins with no margin
-modelled, the same rule the slot picker already uses: at the measured rates (218 MB in 76 ms,
-331 MB in 67 ms) a read pays for itself from about thirty tokens of extra depth. Ties go to the
-checkpoint, which needs no read. `--snap-hint-max-reprefill` bounds the forward work either way.
+position, and a fresh slot has none below it either, so without it **every slot that came from
+a snapshot** would have no way back, and its hint would be dropped. Measured on an iSWA model:
+a hint 134 tokens behind a snapshot-restored prefill, no checkpoint anywhere —
+`rolled back 374 -> 240 for a hint at 240, off the SSD`, landing exactly on the position. The
+deeper source wins with no margin modelled, the same rule the slot picker already uses: at the
+measured rates (218 MB in 76 ms, 331 MB in 67 ms) a read pays for itself from about thirty
+tokens of extra depth. Ties go to the checkpoint, which needs no read.
+`--snap-hint-max-reprefill` bounds the forward work either way.
 
 **System messages mid-conversation.** Modern harnesses steer with system or developer
 messages that arrive between turns, not only at the top. Whether that works at all is the
@@ -414,7 +430,7 @@ and switch those two parts off by themselves. The price of separate streams is t
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 18e1bd7              # current master when the series was last rebased; newer usually works
+git checkout 18e1bd7              # the base the series is verified against; newer usually works
 ../llama-server-slot-patches/scripts/apply.sh upstream-18e1bd7 .
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target llama-server -j
 ```
@@ -433,8 +449,8 @@ parallel.
 | Patch | Lines | Applies on its own |
 |---|---|---|
 | `01-kv-pool-placement` | 67 | yes |
-| `02-scheduler-decode-priority` | 143 | yes |
-| `03-slot-management` | 8400 | needs 02 |
+| `02-scheduler-decode-priority` | 146 | yes |
+| `03-slot-management` | 8981 | needs 02 |
 
 **01 — fill the pool from the bottom.** `find_slot` resets the head to 0 as soon as the
 pool has holes, and the restore path fills from the front instead of insisting on a
@@ -445,17 +461,17 @@ Measured performance-neutral.
 **02 — absolute priority for decode.** Two rules. The slot loop runs in order of
 *remaining* prompt tokens, ascending. And while any slot is generating or a smaller prefill
 is waiting, prefills with more than `--prefill-defer-above` tokens left contribute nothing
-to the batch.
+to the batch. A slot that upstream's KV preemption paused goes first: it was generating.
 
 **03 — slot management.** Checkpoint placement and the probe, the prefix index and disk
-snapshots, the RAM tier as the level between slots and disk (with write-back), the in-band
-hint channel, cost-aware slot eviction with a class ordering and garbage collection, prefix
-sharing between slots, and full per-request telemetry. These are
-intertwined in the code — the probe decides where checkpoints go, the eviction dump writes
-the position the probe computed, the hint channel overrides both, and telemetry reads all
-of it — and therefore ship as one patch. **Each part still has its own runtime switch**, no
-rebuild needed. Also carries the test bed under `tools/server/tests-snap/`, including the
-end-to-end vision and tier tests.
+snapshots, the RAM tier as the level between slots and disk (with write-back), the in-band hint
+channel and Anthropic `cache_control` as hints, cost-aware slot eviction with a class ordering
+and garbage collection, prefix sharing between slots, and full per-request telemetry. These are
+intertwined in the code — the probe decides where checkpoints go, the eviction dump writes the
+position the probe computed, the hint channel overrides both, and telemetry reads all of it —
+and therefore ship as one patch. **Each part still has its own runtime switch**, no rebuild
+needed. Also carries the test bed under `tools/server/tests-snap/`, including the end-to-end
+vision and tier tests.
 
 ## 🧪 Tested with
 
@@ -464,10 +480,11 @@ end-to-end vision and tier tests.
 | Qwen 3.8 Flash-Next 125B-A6B | `qwen4exp` — hybrid: 36 of 48 layers recurrent, sparse selected attention, 51B n-gram table off-GPU, MTP draft head, vision | **bit-exact** |
 | Qwen 3.8 27B | hybrid: 48 Gated DeltaNet (recurrent) + 16 attention layers | **bit-exact** |
 | Gemma 4 31B / 12B | iSWA (sliding-window attention, no recurrent state) | works, output equivalent but not token-identical |
+| Qwen4 35B-A3B | `qwen4exp` — hybrid: 30 Gated DeltaNet + 10 attention layers, MoE, vision; CPU only (AVX2) | works |
 | Qwen 2.5 0.5B | plain global attention | works |
 
 Flash-Next is the one this runs on in production, at a 261 888-token context with six slots
-and a unified KV cache. It is also the most demanding of the four: 36 recurrent layers mean a
+and a unified KV cache. It is also the most demanding of the five: 36 recurrent layers mean a
 change at the tail of the prompt costs the whole prompt without a checkpoint, and a checkpoint
 there costs **112.6 MiB + 2.023 KiB per token** — 630 MiB at full context, per slot. That is
 the case the budget, the rank ordering and the probe's restraint were all measured against.
@@ -514,10 +531,14 @@ like a hit.
 All combinations are clean, and none of them recomputes a token except where the divergence
 lies below every checkpoint (the rewriting harness, 14 tokens in). The hardest of them is the
 real tool loop under the last-query template: nine appending iterations, a far-back position
-computed on each and placeable on none, longer than the checkpoint cap — the case the first
-version of this bed could not see, because its "tool loops" were a history shape, never a
-request that continued after a tool result.
-Details in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md#test-bed).
+computed on each and placeable on none, longer than the checkpoint cap — a request that
+continues after a tool result, not only a history that contains one.
+
+That is on a global-attention model. On a hybrid model the bed also checks that a hinted
+checkpoint sits exactly at the divergence, and it reports findings of one or two tokens each:
+the hint backs off one token on purpose, and Qwen4's template renders a turn whose reasoning
+was dropped as an empty `<think></think>`, so the opening tag stays shared one token past the
+probe's range. Details in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md#test-bed).
 
 ## ⚠️ Before you turn any of this on
 
@@ -533,17 +554,18 @@ chat and agent work. If you need byte-identical replay of a session, either keep
 off for that model or use a non-SWA one.
 
 **Checkpoints are the memory cost to watch**, and it differs by an order of magnitude
-between architectures: 155 MiB each on the 27B, 800 MiB on an iSWA model, and on Flash-Next
-112.6 MiB plus 2.023 KiB per token — 630 MiB at full context. Times `--ctx-checkpoints`, times
-the number of slots. That is host RAM, on top of the KV cache.
+between architectures: about 70 MB each on Qwen4 35B-A3B, 155 MiB on the 27B, 800 MiB on an
+iSWA model, and on Flash-Next 112.6 MiB plus 2.023 KiB per token — 630 MiB at full context.
+Times `--ctx-checkpoints`, times the number of slots. That is host RAM, on top of the KV cache.
 `--ctx-checkpoint-budget-mb` bounds the total; `ckpt_mb` in the telemetry reports it.
 
 **A known risk in 02.** A long prefill yields to *every* decode. Under continuous traffic
 it can wait a long time; a safety valve is not implemented. Watch `ms_prepare` in the
 telemetry.
 
-**All numbers come from one machine.** An APU with unified memory, measured with the two
-models above. The mechanisms are general, the magnitudes are not transferable.
+**The numbers come from two machines.** The tables above from an APU with unified memory and
+the two Qwen 3.8 models, the Qwen4 numbers from a CPU-only desktop (i5-12500T). The mechanisms
+are general, the magnitudes are not transferable.
 
 ## 📄 License and thanks
 
