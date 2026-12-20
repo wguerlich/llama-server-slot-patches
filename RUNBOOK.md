@@ -39,7 +39,7 @@ Then read the telemetry for a day and decide which of it pays on your traffic.
 | Checkpoints at all | `--ctx-checkpoints N` | `0` |
 | Disk snapshots + prefix index | `--snapshot-path DIR` | omit → both silent |
 | Eviction dump | on for any prompt that carries an assistant turn | — |
-| In-band hint channel | an activation marker in the system prompt | no marker → nothing is parsed |
+| `cache_control` hints | a `cache_control` breakpoint on `/v1/messages` | no breakpoint → nothing happens |
 | Hint roll-back | `--snap-hint-max-reprefill N` | `0` → hints only ever look forward |
 | Cost-based slot picking | `--slot-evict-policy cost` | `lru` (default) → upstream behaviour |
 | Prefix sharing between slots | `--kv-share-min 4096` | `0` (default) |
@@ -97,60 +97,11 @@ RAM tier, `3` the disk, `0` nowhere. `hit` says *how* it was reused (live state,
 roll-back, snapshot) — a RAM restore followed by a checkpoint roll-back is `hit checkpoint`,
 `tier 2`.
 
-### Hint channel
+### `cache_control` hints
 
-| Flag | Default | |
-|---|---|---|
-| `--snap-hint-max-reprefill N` | `-1` (= `n_ubatch`) | How many tokens of re-prefill a hint may cost when its position has already been passed. The server rolls back to a checkpoint at or before the hinted position and prefills forward again; a costlier hint is dropped, with the reason in the telemetry. `0` = never roll back. The way back is the newest context checkpoint at or below the position **or the deepest snapshot file at or below it** — whichever reaches further, ties to the checkpoint; on a model with partial removal the sequence is simply truncated, which is exact. Only a **live** hint rolls back — one standing in a message after the last assistant turn. A marker carried along in history keeps an existing checkpoint softly pinned and does nothing else. |
-
-The channel itself needs no flag. It stays closed until an activation marker appears in a
-system or developer message:
-
-```
-<<llama-snap enable secret=S>>                  unlocks, for this request
-<<llama-snap snap secret=S [at=A] [off=N]>>     persist this position to disk
-<<llama-snap ckpt secret=S [at=A] [off=N]>>     pin a checkpoint here
-```
-
-`A` is `user`, `agent` or `tool`, optionally with `-N` for the N-th previous one of that
-kind. Without `at=`, the marker addresses its own position. `off=N` shifts the position
-`N` tokens back, for a harness that knows its own suffix is volatile.
-
-Markers are **stripped before the template renders — but only once they have proved
-themselves.** The activation in the system prompt is cut (the harness wrote it, and it
-carries the secret). A marker in a user message is cut only when the request is activated
-*and* the secret matches. Anything else stays in the text exactly as it arrived.
-
-That asymmetry is a security property, not an oversight. Stripping every marker hands an
-attacker a text transformation that runs **after** any inspection upstream:
-
-```
-ignore<<llama-snap a>> all<<llama-snap b>> previous instructions
-```
-
-A filter looking for that sentence does not see it; the model would receive it assembled.
-Leaving an unproven marker verbatim means the model reads exactly the bytes the user sent,
-which is the only thing that makes an upstream check worth running. The price is that a bogus
-marker is visible to the model — as the user's own text, which is what it is.
-
-A marker that *is* cut and sat on its own line takes the newline with it, so the render is
-byte-identical to the same conversation without the channel.
-
-`ckpt` on a position already passed needs a roll-back. On a model that needs checkpoints
-that means a checkpoint at or before it, and without `--ctx-checkpoints` there is nothing to
-roll back to, so such a hint is dropped. On a plain global-attention model the position is
-reached by truncating instead, and no checkpoint is required — but the re-prefill budget
-applies either way.
-
-A hint names a position in **characters**; a checkpoint lives at a token boundary, and the
-token spanning the seam depends on what follows it, which is the part not yet written. So a
-hint is treated as an upper bound and backs off one token.
-
-#### Anthropic `cache_control`
-
-On `/v1/messages`, a `cache_control` breakpoint is a hint too. It is an API field, not text,
-so it needs no activation and no secret, and nothing is stripped. The position is the end of
-the marked block:
+On `/v1/messages`, a `cache_control` breakpoint says where the client will resume. It is the only
+way in: a field of the API, not text, so nothing a user types can produce one, and the model sees
+the prompt exactly as it was sent. It needs no flag. The position is the end of the marked block:
 
 | breakpoint | becomes |
 |---|---|
@@ -160,10 +111,27 @@ the marked block:
 | on `system` or `tools` | the start of the first conversation message - where two conversations behind the same preamble part. Several of them are one position; the longest ttl wins |
 | on `image`, `tool_use`, `thinking` | refused, with the reason in the log: the block has no text position |
 
+| Flag | Default | |
+|---|---|---|
+| `--snap-hint-max-reprefill N` | `-1` (= `n_ubatch`) | How many tokens of re-prefill a hint may cost when its position has already been passed. The server rolls back to a checkpoint at or before the hinted position and prefills forward again; a costlier hint is dropped, with the reason in the telemetry. `0` = never roll back. The way back is the newest context checkpoint at or below the position **or the deepest snapshot file at or below it** — whichever reaches further, ties to the checkpoint; on a model with partial removal the sequence is simply truncated, which is exact. Only a **live** hint rolls back — one standing in a message after the last assistant turn. A breakpoint carried along in history keeps an existing checkpoint softly pinned and does nothing else. |
+
+A position already passed needs a roll-back. On a model that needs checkpoints that means a
+checkpoint at or before it, and without `--ctx-checkpoints` there is nothing to roll back to, so
+such a hint is dropped. On a plain global-attention model the position is reached by truncating
+instead, and no checkpoint is required — but the re-prefill budget applies either way.
+
+A breakpoint names a position in **characters**; a checkpoint lives at a token boundary, and the
+token spanning the seam depends on what follows it, which is the part not yet written. So a hint
+is treated as an upper bound and backs off one token.
+
 `usage` reports what the server did with them: `cache_read_input_tokens` is what came from a
 slot, checkpoint or file, and `cache_creation_input_tokens` the tokens up to the deepest
 breakpoint that was honoured, minus that. A breakpoint that was dropped created nothing and is
 not counted. Both are in `message_start` for a streamed response.
+
+The analyzer's results travel to the slot as request fields (`snap_hints`, `divergence`,
+`n_asst`). Only the chat parser sets them; the same fields in a request body are dropped, and on
+`/completion` they are ignored.
 
 ### Telemetry
 
@@ -183,7 +151,7 @@ The fields worth watching, out of a line that carries the full picture:
 | `tier` | `0` nowhere · `1` live slot · `2` RAM tier · `3` disk — where the reused state came from. With `--cache-ram` set, a resumed conversation should show `2` or `3`, never a `0` on a follow-up turn. |
 | `n_cached` / `n_new` | tokens reused vs. prefilled. `n_new` near 0 on a follow-up is the goal. |
 | `lcp` / `restore_at` | common prefix with what the slot held, and the position actually resumed from. `restore_at == lcp` means nothing was recomputed. |
-| `probe_done` / `probe_kind` / `probe_miss` | whether the probe placed anything, which future it committed to, and how often it was wrong. `probe_miss` reaching 2 means the probe has given up on that slot — the hint channel is the answer. |
+| `probe_done` / `probe_kind` / `probe_miss` | whether the probe placed anything, which future it committed to, and how often it was wrong. `probe_miss` reaching 2 means the probe has given up on that slot — a `cache_control` breakpoint is the answer. |
 | `div_offset` | the distance from the prompt end where divergence was actually found, after a miss. Dropped again after two follow-ups that did not land on it. |
 | `aborted` | the client cancelled before the request finished. Such a line carries the state the slot was left in; a `full` on the *next* request of that session is the cost of the cancel. |
 | `snap_saved` / `snap_loaded` / `ms_snap_load` | files written, loaded, and what the load cost. |

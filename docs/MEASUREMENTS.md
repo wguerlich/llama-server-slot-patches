@@ -573,6 +573,26 @@ shared and the prompts part one token after the probe's range.
 The cascade 01, 01+02, 01+02+03 applies to a pristine `18e1bd7` and every step compiles; the
 regenerated series reproduces the reference tree bit for bit.
 
+## Hints from `cache_control` only (2026-12-20)
+
+A `cache_control` breakpoint on `/v1/messages` is the only way a client declares a position; the
+in-band marker channel is gone. The server's own request fields (`snap_hints`, `divergence`,
+`n_asst`) are taken only from the chat parser, never from a request body. Same model and machine
+as the section above:
+
+| test | result |
+|---|---|
+| test bed (native / last / last-query / preserve / strip) | 3 / 0 / 0 / 0 / 0 findings |
+| `wrapped` / `wrapped-hint`, native template | 143 / 3 tokens recomputed over three follow-up turns |
+| `hints-test.py` | 0 findings - B: rolled back 151 -> 65, new checkpoint at 119; D: file at 708 of 1 772; E: a 1h breakpoint at 26 tokens became a checkpoint; G: rolled back 994 -> 684 off the SSD, 310 tokens of re-prefill; H: a forged `snap_hints` ignored on `/completion` and `/v1/chat/completions` |
+| `vision-test.py` | 0 findings - 824 of 841 and 3 706 of 3 723 tokens restored after a restart, 17 recomputed (the answers are generated, so the lengths vary from run to run) |
+| `tier-test.py` | 0 findings - the same counts as above |
+| component tests | 534 assertions, 0 failures |
+
+`wrapped-hint` accepts a checkpoint one token before the divergence, the back-off a hint makes by
+design; that was its three findings per template. The three native findings are the
+`<think></think>` case above.
+
 ## Reproducing any of this
 
 Every number above comes from `--telemetry-file`. Turn it on, run your own traffic, and

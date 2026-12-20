@@ -20,7 +20,7 @@ check "prefix sharing"           "$C" 'kv_share_min'                            
 check "prefix index"             "$C" 'prefix_index'                                      5
 check "disk snapshots"           "$C" 'snapshot_path'                                     6
 check "divergence probe"         "$C" 'probe_at\|ckpt_probe'                             5
-check "hint channel"             "$TREE/tools/server/server-analyzer.h" 'llama-snap'      3
+check "hint analyzer"            "$TREE/tools/server/server-analyzer.h" 'add_breakpoints\|resolve_tokens' 2
 check "request telemetry"        "$C" 'telemetry_file'                                     4
 check "RAM tier -> disk tier"    "$C" 'snapshot_writeback'                                4
 check "RAM tier carries session" "$TREE/tools/server/server-slot-sched.h" 'session'      3

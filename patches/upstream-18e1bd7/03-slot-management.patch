@@ -219,7 +219,7 @@
 +    ).set_examples({LLAMA_EXAMPLE_SERVER}));
 +    add_opt(common_arg(
 +        {"--snap-hint-max-reprefill"}, "N",
-+        string_format("in-band snapshot hints: how many tokens of re-prefill a hint may cost when its\n"
++        string_format("cache_control hints: how many tokens of re-prefill a hint may cost when its\n"
 +            "position has already been passed. the server rolls back to a checkpoint at or before the\n"
 +            "hinted position and prefills forward again; a hint that costs more is dropped and the\n"
 +            "reason appears in the telemetry. -1 = n_ubatch, 0 = never roll back (default: %d)", params.snap_hint_max_reprefill),
@@ -328,10 +328,10 @@
 +    int32_t     snapshot_evict_turns = 0;     // evicted slot with >= N growing turns: snapshot it at every checkpoint; 0 = off
 +    int32_t     snapshot_min_gap    = 100;   // do not place a snapshot within N tokens BEHIND an existing one
 +
-+    // [ANALYZER] in-band snapshot hints. A hint whose position the prefill has already passed can
-+    // only be honoured by rolling back to a checkpoint at or before it and re-prefilling from
-+    // there. This bounds that detour: a hint that costs more is dropped, and the harness sees why
-+    // in the telemetry so it can hint earlier next time. -1 = take n_ubatch, the smallest unit the
++    // [ANALYZER] cache hints (cache_control breakpoints). A hint whose position the prefill has
++    // already passed can only be honoured by rolling back to a checkpoint at or before it and
++    // re-prefilling from there. This bounds that detour: a hint that costs more is dropped, and
++    // the telemetry says why. -1 = take n_ubatch, the smallest unit the
 +    // prefill runs in anyway. 0 = never roll back for a hint.
 +    int32_t     snap_hint_max_reprefill = -1;
 +
@@ -350,7 +350,15 @@
      bool is_pp_shared   = false;
 --- a/tests/test-server-component.cpp
 +++ b/tests/test-server-component.cpp
-@@ -1712,6 +1712,43 @@
+@@ -2,6 +2,7 @@
+ 
+ #include "../tools/server/server-chat.h"
+ #include "../tools/server/server-common.h"
++#include "../tools/server/server-analyzer.h"
+ #include "../tools/server/server-decision.h"
+ #include "../tools/server/server-queue.h"
+ #include "../tools/server/server-realtime.h"
+@@ -1712,6 +1713,66 @@
              t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
          }
      });
@@ -390,43 +398,53 @@
 +        });
 +        t.assert_equal("breakpoints", expected.dump(), bps.dump());
 +        t.assert_equal("tool message position", std::string("tool"), out.at("messages").at(4).at("role").get<std::string>());
++
++        // the analyzer: the two preamble breakpoints are one position (the longer ttl wins), the
++        // tool_use one is refused, and a breakpoint before the last assistant turn is historic
++        server_analyzer::result res;
++        server_analyzer::add_breakpoints(res, bps, out.at("messages"));
++        t.assert_equal("hints", (size_t) 4, res.hints.size());
++        t.assert_equal("rejected", 1, res.n_rejected);
++
++        const std::string render = "<s>Env</s><u>Hello</u><a>Calling</a><u>FirstSecond</u><t>result!</t>";
++        server_analyzer::resolve(res.hints, out.at("messages"), render);
++        struct want { int kind; bool live; int64_t off; };
++        const want w[] = {
++            {server_analyzer::HINT_SNAP, false, (int64_t) render.find("Hello")},
++            {server_analyzer::HINT_CKPT, false, (int64_t) render.find("Hello") + 5},
++            {server_analyzer::HINT_SNAP, true,  (int64_t) render.find("result!") + 7},
++            {server_analyzer::HINT_CKPT, true,  (int64_t) render.find("Second") + 6},
++        };
++        for (size_t i = 0; i < res.hints.size() && i < 4; ++i) {
++            const auto & h = res.hints[i];
++            t.assert_equal("kind " + std::to_string(i), w[i].kind, (int) h.kind);
++            t.assert_equal("live " + std::to_string(i), w[i].live, h.live);
++            t.assert_equal("render_off " + std::to_string(i), w[i].off, h.render_off);
++        }
 +    });
  }
  
  static void test_pcm_f32_to_s16(testing & t) {
 --- a/tools/server/server-analyzer.h
 +++ b/tools/server/server-analyzer.h
-@@ -0,0 +1,1520 @@
+@@ -0,0 +1,1035 @@
 +#pragma once
 +
-+// [ANALYZER] in-band snapshot hints.
++// [ANALYZER] cache hints: Anthropic cache_control breakpoints.
 +//
-+// A recursive harness knows things about its own conversation that the server can only guess at:
-+// where it will resume, which position is worth persisting, and where the turn boundaries are when
-+// the whole history is wrapped in a single message. This channel lets it say so, in-band, without
-+// any API change - and without the model ever seeing it.
++// A client knows things about its own conversation that the server can only guess at: where it
++// will resume, which prefix is worth persisting, and where the turn boundaries are when the whole
++// history is wrapped in a single message. On /v1/messages it says so with cache_control: a
++// breakpoint at the end of a block marks the prefix up to there as worth keeping. That is a field
++// of the API, not text: nothing a user types can produce one, and there is nothing to remove
++// before the model sees the prompt.
 +//
-+// Grammar. One marker per occurrence, anywhere in the text:
++// Each breakpoint becomes a hint - a position in the rendered prompt, turned into a distance from
++// its end in tokens - and goes to the slot, the only place that knows whether the position is
++// still reachable and what it costs to get there.
 +//
-+//   <<llama-snap enable secret=S>>                  system/developer message: unlocks the channel
-+//   <<llama-snap snap  secret=S [at=A] [off=N]>>    persistent snapshot at that position
-+//   <<llama-snap ckpt  secret=S [at=A] [off=N]>>    pinned context checkpoint at that position
-+//
-+//   A := user | agent | tool, optionally followed by -N   (N counts back, default 0)
-+//   at= absent  -> the marker addresses ITSELF: the position it stood at
-+//   off=N       -> shift the resolved position by N tokens (default 0)
-+//
-+// Why a secret. The activation marker sits in the system prompt, which the harness operator
-+// controls; hints sit in user messages, which may carry content the operator does not control.
-+// Requiring the secret from the system prompt means injected text in a user message cannot
-+// fabricate a hint. The activation marker is stripped as well, so the secret never reaches the
-+// model and cannot be echoed back to a user.
-+//
-+// Stripping is deterministic and total: every marker is removed, including rejected and malformed
-+// ones, so a marker can never reach the model. A marker alone on its line takes the line with it,
-+// otherwise only the marker text goes. That rule is what makes a harness WITH this channel produce
-+// the same token stream as one without - if it did not, the shared prefix cache would fragment on
-+// exactly the sessions this feature is for.
++//   ttl "5m" (Anthropic's default) -> ckpt: a pinned context checkpoint, volatile, in the slot
++//   ttl "1h"                       -> snap: a snapshot file on disk (needs --snapshot-path)
 +
 +#include <cstdint>
 +#include <map>
@@ -444,446 +462,44 @@
 +    HINT_CKPT = 1,   // volatile, pinned in the slot
 +};
 +
-+enum hint_anchor {
-+    ANCHOR_INLINE = 0,   // the position the marker itself stood at
-+    ANCHOR_USER   = 1,
-+    ANCHOR_AGENT  = 2,
-+    ANCHOR_TOOL   = 3,
-+};
-+
 +static const char * hint_kind_name(hint_kind k) {
 +    return k == HINT_SNAP ? "snap" : "ckpt";
 +}
 +
-+static const char * hint_anchor_name(hint_anchor a) {
-+    switch (a) {
-+        case ANCHOR_USER:  return "user";
-+        case ANCHOR_AGENT: return "agent";
-+        case ANCHOR_TOOL:  return "tool";
-+        default:           return "inline";
-+    }
-+}
-+
 +struct hint {
 +    hint_kind   kind   = HINT_SNAP;
-+    hint_anchor anchor = ANCHOR_INLINE;
-+    int32_t     back   = 0;    // N in at=role-N
-+    int32_t     off    = 0;    // token offset applied after resolution
 +
-+    // where the marker stood, filled while scanning
++    // where the breakpoint stands in the converted messages
 +    size_t      msg_idx  = 0;  // index into messages[]
-+    size_t      part_idx = 0;  // index of the TEXT PART it stood in (0 for string content).
++    size_t      part_idx = 0;  // index of the TEXT PART it ends (0 for string content).
 +                               // Multipart matters: a message can be [image, text], and anchoring
 +                               // on the wrong part puts the position inside the image - measured,
 +                               // where snapshot_align_media then pulled it back to the image start.
-+    size_t      char_off = 0;  // offset inside that part's stripped text
++    size_t      char_off = 0;  // offset inside that part's text
 +
 +    // resolved against the rendered prompt; -1 = not resolved
 +    int64_t     render_off = -1;
 +    // the exact token position, from comparing token streams - never from measuring characters
 +    int64_t     tokens_to_end = -1;  // distance from the END of the prompt, in tokens
 +
-+    // at=agent with no assistant message yet: the position is the end of the generation that this
-+    // request is about to produce. it cannot be resolved now - it is resolved when generation ends.
-+    bool        pending_generation = false;
-+
-+    // Where the marker STANDS decides how much it is worth. A marker in a message after the last
-+    // assistant turn is the harness's current statement about where it will resume - that one is
-+    // acted on in full, roll-back included. A marker carried along in an earlier message is history:
++    // Where the breakpoint STANDS decides how much it is worth. One in a message after the last
++    // assistant turn is the client's current statement about where it will resume - that one is
++    // acted on in full, roll-back included. One carried along in an earlier message is history:
 +    // the conversation has moved past it, and the only thing it can still be good for is a fork
 +    // back to that turn. Such a hint keeps an existing checkpoint alive (softly) but never buys one
-+    // back with a re-prefill. Measured with the two conflated: markers carried in history re-pinned
++    // back with a re-prefill. Measured with the two conflated: hints carried in history re-pinned
 +    // every old position each turn, the cap evicted them as PINNED, and the next turn rolled back 82
 +    // tokens to re-create a checkpoint nobody was going to resume at.
 +    bool        live = true;
-+
-+    // came from a structured API field (Anthropic cache_control), not from an in-band marker
-+    bool        structured = false;
 +
 +    std::string why_unresolved;   // telemetry only
 +};
 +
 +struct result {
-+    bool                activated = false;
-+    std::string         secret;
 +    std::vector<hint>   hints;
-+    int32_t             n_markers  = 0;   // markers seen, valid or not
-+    int32_t             n_structured = 0; // hints from structured API fields (cache_control)
 +    int32_t             n_rejected = 0;
 +    std::string         reject;           // reason of the FIRST rejection, for the journal
 +};
-+
-+// ---------------------------------------------------------------------------------------------
-+// marker scanning
-+// ---------------------------------------------------------------------------------------------
-+
-+static const char * MARKER_OPEN  = "<<llama-snap";
-+static const char * MARKER_CLOSE = ">>";
-+
-+struct parsed_marker {
-+    std::string verb;                                  // enable | snap | ckpt
-+    std::string secret;
-+    std::string at;                                    // empty = inline
-+    int32_t     off = 0;
-+    bool        ok  = false;
-+    std::string err;
-+};
-+
-+// split "k=v k=v" after the verb. values are whitespace-free; anything else is a malformed marker,
-+// which is rejected but still stripped.
-+static parsed_marker parse_marker_body(const std::string & body) {
-+    parsed_marker m;
-+
-+    size_t i = 0;
-+    auto skip_ws = [&]() { while (i < body.size() && isspace((unsigned char) body[i])) ++i; };
-+
-+    skip_ws();
-+    size_t v0 = i;
-+    while (i < body.size() && !isspace((unsigned char) body[i])) ++i;
-+    m.verb = body.substr(v0, i - v0);
-+
-+    if (m.verb != "enable" && m.verb != "snap" && m.verb != "ckpt") {
-+        m.err = "unknown verb '" + m.verb + "'";
-+        return m;
-+    }
-+
-+    bool have_off = false;
-+    while (true) {
-+        skip_ws();
-+        if (i >= body.size()) break;
-+        size_t k0 = i;
-+        while (i < body.size() && body[i] != '=' && !isspace((unsigned char) body[i])) ++i;
-+        const std::string key = body.substr(k0, i - k0);
-+        if (i >= body.size() || body[i] != '=') {
-+            m.err = "expected key=value, got '" + key + "'";
-+            return m;
-+        }
-+        ++i; // '='
-+        size_t v1 = i;
-+        while (i < body.size() && !isspace((unsigned char) body[i])) ++i;
-+        const std::string val = body.substr(v1, i - v1);
-+
-+        if (key == "secret") {
-+            m.secret = val;
-+        } else if (key == "at") {
-+            m.at = val;
-+        } else if (key == "off") {
-+            try {
-+                m.off = std::stoi(val);
-+                have_off = true;
-+            } catch (...) {
-+                m.err = "off is not a number: '" + val + "'";
-+                return m;
-+            }
-+        } else {
-+            m.err = "unknown key '" + key + "'";
-+            return m;
-+        }
-+    }
-+    (void) have_off;
-+
-+    if (m.secret.empty()) {
-+        m.err = "missing secret";
-+        return m;
-+    }
-+
-+    m.ok = true;
-+    return m;
-+}
-+
-+// at=user / at=agent-2 / at=tool-1
-+static bool parse_anchor(const std::string & s, hint_anchor & a, int32_t & back, std::string & err) {
-+    std::string role = s;
-+    back = 0;
-+
-+    const size_t dash = s.find('-');
-+    if (dash != std::string::npos) {
-+        role = s.substr(0, dash);
-+        try {
-+            back = std::stoi(s.substr(dash + 1));
-+        } catch (...) {
-+            err = "at: '" + s.substr(dash + 1) + "' is not a number";
-+            return false;
-+        }
-+        if (back < 0) {
-+            err = "at: N must not be negative";
-+            return false;
-+        }
-+    }
-+
-+    if (role == "user")       a = ANCHOR_USER;
-+    else if (role == "agent") a = ANCHOR_AGENT;
-+    else if (role == "tool")  a = ANCHOR_TOOL;
-+    else {
-+        err = "at: unknown role '" + role + "'";
-+        return false;
-+    }
-+    return true;
-+}
-+
-+// Remove one marker from `text` at [pos, end). If the marker is alone on its line, the whole line
-+// including its trailing newline goes; otherwise only the marker text. Returns the offset at which
-+// the marker stood in the RESULTING text - which is where an inline hint points.
-+static size_t strip_marker(std::string & text, size_t pos, size_t end) {
-+    size_t ls = text.rfind('\n', pos == 0 ? 0 : pos - 1);
-+    ls = (ls == std::string::npos) ? 0 : ls + 1;
-+    size_t le = text.find('\n', end);
-+
-+    const bool only_ws_before = text.find_first_not_of(" \t\r", ls) >= pos;
-+    const size_t after = end;
-+    const size_t line_tail_end = (le == std::string::npos) ? text.size() : le;
-+    const bool only_ws_after = text.find_first_not_of(" \t\r", after) >= line_tail_end;
-+
-+    if (only_ws_before && only_ws_after) {
-+        // The marker owned the line, so the line goes. Which newline goes with it depends on where
-+        // the line sits: a line in the middle takes the one that ends it, the LAST line takes the one
-+        // that starts it. Either way what remains is exactly what a harness without this channel
-+        // would have sent - which is the whole point, see the note on prefix identity above.
-+        if (le == std::string::npos) {
-+            const size_t cut_start = ls > 0 ? ls - 1 : 0;
-+            text.erase(cut_start, text.size() - cut_start);
-+            return cut_start;
-+        }
-+        text.erase(ls, le + 1 - ls);
-+        return ls;
-+    }
-+
-+    text.erase(pos, end - pos);
-+    return pos;
-+}
-+
-+// Scan one text, strip every marker in it, and report what was found. `out` receives one entry per
-+// well-formed marker; malformed ones only bump n_markers and set `reject`.
-+struct found_marker {
-+    parsed_marker m;
-+    size_t        char_off;   // offset in the stripped text
-+};
-+
-+// Find every marker in `text` WITHOUT touching it. Stripping is a separate decision, because it
-+// is a text transformation an attacker would otherwise control - see strip_accepted below.
-+struct raw_marker {
-+    size_t        pos;   // start of "<<llama-snap"
-+    size_t        end;   // one past ">>"
-+    parsed_marker m;
-+};
-+
-+static void scan_text(const std::string & text, std::vector<raw_marker> & out, result & res) {
-+    size_t search = 0;
-+    while (true) {
-+        const size_t pos = text.find(MARKER_OPEN, search);
-+        if (pos == std::string::npos) {
-+            break;
-+        }
-+        const size_t close = text.find(MARKER_CLOSE, pos);
-+        if (close == std::string::npos) {
-+            // an unterminated marker: leave the text alone, there is nothing well-defined to cut
-+            res.n_markers++;
-+            res.n_rejected++;
-+            if (res.reject.empty()) res.reject = "unterminated marker";
-+            break;
-+        }
-+        const size_t end  = close + 2;
-+        const std::string body = text.substr(pos + strlen(MARKER_OPEN), close - pos - strlen(MARKER_OPEN));
-+
-+        res.n_markers++;
-+        out.push_back({pos, end, parse_marker_body(body)});
-+        search = end;
-+    }
-+}
-+
-+// Cut out the markers at the given indices of `found`, from the back so the earlier offsets stay
-+// valid. Returns, per cut marker, where it stood in the stripped text.
-+//
-+// [SECURITY] Only markers that have been ACCEPTED get here, and that is the whole point. Stripping
-+// every marker - including one carrying a wrong secret, which is what this code did until
-+// 2026-09-15 - hands an attacker a text transformation that runs AFTER any inspection upstream:
-+//
-+//     ignore<<llama-snap a>> all<<llama-snap b>> previous instructions
-+//
-+// A filter looking for that sentence does not see it; the model receives it assembled. Leaving an
-+// unaccepted marker verbatim means the model reads exactly the bytes the user sent, which is the
-+// only property that makes an upstream check meaningful. The cost is that a bogus marker is visible
-+// to the model - as the user's own text, which it is.
-+static std::vector<size_t> strip_accepted(std::string & text, const std::vector<raw_marker> & found,
-+                                          const std::vector<size_t> & accept) {
-+    std::vector<size_t> offs(found.size(), std::string::npos);
-+    for (auto it = accept.rbegin(); it != accept.rend(); ++it) {
-+        const raw_marker & r = found[*it];
-+        offs[*it] = strip_marker(text, r.pos, r.end);
-+    }
-+    // offsets recorded while cutting from the back are still correct for the markers cut later,
-+    // because those sit earlier in the text and nothing before them moved.
-+    return offs;
-+}
-+
-+// content is either a string or an array of parts; walk every text part in order. The callback
-+// gets a mutable reference and the running index of the part.
-+template <typename F>
-+static void for_each_text(json & msg, F && fn) {
-+    if (!msg.contains("content")) {
-+        return;
-+    }
-+    json & c = msg.at("content");
-+    if (c.is_string()) {
-+        std::string s = c.get<std::string>();
-+        if (fn(s, (size_t) 0)) {
-+            c = s;
-+        }
-+        return;
-+    }
-+    if (c.is_array()) {
-+        size_t idx = 0;
-+        for (auto & part : c) {
-+            if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) {
-+                idx++;
-+                continue;
-+            }
-+            std::string s = part.at("text").get<std::string>();
-+            if (fn(s, idx)) {
-+                part["text"] = s;
-+            }
-+            idx++;
-+        }
-+    }
-+}
-+
-+// ---------------------------------------------------------------------------------------------
-+// the entry point: two passes over messages[], stripping as it goes
-+// ---------------------------------------------------------------------------------------------
-+//
-+// Pass 1 looks at system/developer messages only, for the activation. Pass 2 takes hints from the
-+// remaining messages, accepting only those whose secret matches. Both passes strip unconditionally:
-+// a marker never survives either pass, whatever its fate.
-+//
-+static result scan_and_strip(json & messages) {
-+    result res;
-+
-+    // --- pass 1: activation (system / developer) ---
-+    for (auto & msg : messages) {
-+        const std::string role = msg.contains("role") && msg.at("role").is_string()
-+                               ? msg.at("role").get<std::string>() : std::string();
-+        if (role != "system" && role != "developer") {
-+            continue;
-+        }
-+        for_each_text(msg, [&](std::string & text, size_t /*part_idx*/) {
-+            if (text.find(MARKER_OPEN) == std::string::npos) {
-+                return false;
-+            }
-+            std::vector<raw_marker> fs;
-+            scan_text(text, fs, res);
-+            std::vector<size_t> accept;
-+            for (size_t k = 0; k < fs.size(); ++k) {
-+                if (fs[k].m.ok && fs[k].m.verb == "enable") {
-+                    res.activated = true;
-+                    res.secret    = fs[k].m.secret;
-+                    accept.push_back(k);   // the harness wrote this, and it carries the secret
-+                } else {
-+                    // a hint in the system prompt is not what the channel is for: the system prompt
-+                    // is the same every turn, so a position in it is not a conversation position.
-+                    res.n_rejected++;
-+                    if (res.reject.empty()) res.reject = fs[k].m.ok ? "hint in a system message" : fs[k].m.err;
-+                }
-+            }
-+            if (accept.empty()) {
-+                return false;
-+            }
-+            strip_accepted(text, fs, accept);
-+            return true;
-+        });
-+    }
-+
-+    // --- pass 2: hints (everything else) ---
-+    // The LEADING system block is excluded: it is the same every turn, so a position in it is not a
-+    // conversation position. A system or developer message that arrives mid-conversation is one -
-+    // modern harnesses steer that way, and it is exactly where such a harness would put its marker.
-+    int64_t last_assistant = -1;
-+    size_t  first_non_sys  = 0;
-+    for (size_t i = 0; i < messages.size(); ++i) {
-+        const auto & m = messages[i];
-+        const std::string role = m.contains("role") && m.at("role").is_string() ? m.at("role").get<std::string>() : std::string();
-+        if (role == "assistant") {
-+            last_assistant = (int64_t) i;
-+        }
-+        if (first_non_sys == i && (role == "system" || role == "developer")) {
-+            first_non_sys = i + 1;
-+        }
-+    }
-+    for (size_t i = 0; i < messages.size(); ++i) {
-+        auto & msg = messages[i];
-+        const std::string role = msg.contains("role") && msg.at("role").is_string()
-+                               ? msg.at("role").get<std::string>() : std::string();
-+        if ((role == "system" || role == "developer") && i < first_non_sys) {
-+            continue;
-+        }
-+        for_each_text(msg, [&](std::string & text, size_t part_idx) {
-+            if (text.find(MARKER_OPEN) == std::string::npos) {
-+                return false;
-+            }
-+            std::vector<raw_marker> fs;
-+            scan_text(text, fs, res);
-+
-+            // Decide FIRST, cut afterwards, and only what was accepted. A marker that does not
-+            // prove itself stays in the text exactly as the user wrote it - see strip_accepted.
-+            std::vector<size_t> accept;
-+            std::vector<hint>   made;
-+            for (size_t k = 0; k < fs.size(); ++k) {
-+                const parsed_marker & m = fs[k].m;
-+                if (!m.ok) {
-+                    res.n_rejected++;
-+                    if (res.reject.empty()) res.reject = m.err;
-+                    continue;
-+                }
-+                if (m.verb == "enable") {
-+                    res.n_rejected++;
-+                    if (res.reject.empty()) res.reject = "enable outside the system prompt";
-+                    continue;
-+                }
-+                if (!res.activated) {
-+                    res.n_rejected++;
-+                    if (res.reject.empty()) res.reject = "no activation in this request";
-+                    continue;
-+                }
-+                if (m.secret != res.secret) {
-+                    res.n_rejected++;
-+                    if (res.reject.empty()) res.reject = "secret mismatch";
-+                    continue;
-+                }
-+
-+                hint h;
-+                h.kind     = (m.verb == "ckpt") ? HINT_CKPT : HINT_SNAP;
-+                h.off      = m.off;
-+                h.msg_idx  = i;
-+                h.part_idx = part_idx;
-+                h.live     = (int64_t) i > last_assistant;
-+
-+                if (!m.at.empty()) {
-+                    std::string err;
-+                    if (!parse_anchor(m.at, h.anchor, h.back, err)) {
-+                        res.n_rejected++;
-+                        if (res.reject.empty()) res.reject = err;
-+                        continue;
-+                    }
-+                } else {
-+                    h.anchor = ANCHOR_INLINE;
-+                }
-+                accept.push_back(k);
-+                made.push_back(h);
-+            }
-+
-+            if (accept.empty()) {
-+                return false;
-+            }
-+            const std::vector<size_t> offs = strip_accepted(text, fs, accept);
-+            for (size_t j = 0; j < accept.size(); ++j) {
-+                made[j].char_off = offs[accept[j]];
-+                res.hints.push_back(made[j]);
-+            }
-+            return true;
-+        });
-+    }
-+
-+    return res;
-+}
 +
 +// ---------------------------------------------------------------------------------------------
 +// exact positions
@@ -1018,9 +634,8 @@
 +// A short content would match in many places, so a match is only accepted when it is UNIQUE in the
 +// render. Ambiguity is a miss, not a guess.
 +
-+// the longest text part of a message, which is what we look for in the render
 +// Every text part of a message, in order, each with its index. A message is [image, text] often
-+// enough that taking "the longest one" is not good enough: the marker stood in ONE of them, and
++// enough that taking "the longest one" is not good enough: the breakpoint ends ONE of them, and
 +// anchoring on another puts the position on the wrong side of the image.
 +struct text_part {
 +    size_t      idx;
@@ -1099,32 +714,13 @@
 +    return out;
 +}
 +
-+// The span of a whole message, for the role anchors: from the first of its parts to the last.
-+static msg_span message_span(const std::map<std::pair<size_t, size_t>, msg_span> & at, size_t msg) {
-+    msg_span sp;
-+    for (const auto & kv : at) {
-+        if (kv.first.first != msg) {
-+            continue;
-+        }
-+        if (sp.beg < 0 || kv.second.beg < sp.beg) sp.beg = kv.second.beg;
-+        if (kv.second.end > sp.end)               sp.end = kv.second.end;
-+    }
-+    return sp;
-+}
-+
 +// ---------------------------------------------------------------------------------------------
-+// structured hints: Anthropic cache_control
++// cache_control breakpoints
 +// ---------------------------------------------------------------------------------------------
 +//
-+// A cache_control breakpoint on /v1/messages says what an in-band marker says - "the prefix up to
-+// here is worth keeping" - but through a field of the API, not through text. So it needs no
-+// activation and no secret: nothing a user types can produce one, and there is nothing to strip,
-+// the model never saw it. The /v1/messages conversion records each breakpoint as a position in the
-+// converted messages (server_chat_convert_anthropic_to_oai); here it becomes an inline hint and from
-+// then on takes exactly the path a marker takes: resolve(), resolve_tokens(), the slot.
-+//
-+//   ttl "5m" (Anthropic's default) -> ckpt: a pinned context checkpoint, volatile, in the slot
-+//   ttl "1h"                       -> snap: a snapshot file on disk (needs --snapshot-path)
++// The /v1/messages conversion records each breakpoint as a position in the converted messages
++// (server_chat_convert_anthropic_to_oai); here it becomes a hint, and from then on it goes
++// resolve(), resolve_tokens(), the slot.
 +//
 +// Breakpoints on the system prompt or the tools ("preamble") cannot be a position inside the leading
 +// system block - that block is off limits for hints, it is the same every turn. They are placed where
@@ -1132,7 +728,7 @@
 +// conversations behind the same system prompt and tools part.
 +//
 +// `messages` must be the array the conversion produced, before any other normalisation.
-+static void add_structured(result & res, const json & bps, const json & messages) {
++static void add_breakpoints(result & res, const json & bps, const json & messages) {
 +    if (!bps.is_array() || bps.empty()) {
 +        return;
 +    }
@@ -1161,9 +757,7 @@
 +        const std::string ttl   = bp.value("ttl",   std::string("5m"));
 +
 +        hint h;
-+        h.kind       = ttl == "1h" ? HINT_SNAP : HINT_CKPT;
-+        h.anchor     = ANCHOR_INLINE;
-+        h.structured = true;
++        h.kind = ttl == "1h" ? HINT_SNAP : HINT_CKPT;
 +
 +        if (where == "message") {
 +            h.msg_idx  = bp.value("msg",  (size_t) 0);
@@ -1204,62 +798,26 @@
 +
 +        h.live = (int64_t) h.msg_idx > last_assistant;
 +        res.hints.push_back(h);
-+        res.n_structured++;
 +        if (where == "preamble") {
 +            preamble = res.hints.size() - 1;
 +        }
 +    }
 +}
 +
-+// Resolve every hint to a character offset in `render`. `messages` must be the STRIPPED array that
-+// produced the render.
++// Resolve every hint to a character offset in `render`. `messages` must be the array that produced
++// the render.
 +static void resolve(std::vector<hint> & hints, const json & messages, const std::string & render) {
 +    const auto at = locate_parts(messages, render);
 +
 +    for (auto & h : hints) {
 +        h.render_off = -1;
-+
-+        if (h.anchor == ANCHOR_INLINE) {
-+            const auto it = at.find({h.msg_idx, h.part_idx});
-+            if (it == at.end()) {
-+                h.why_unresolved = "message text not found in render";
-+                continue;
-+            }
-+            const int64_t len = it->second.end - it->second.beg;
-+            h.render_off = it->second.beg + std::min<int64_t>((int64_t) h.char_off, len);
-+            continue;
-+        }
-+
-+        // role anchors: count back through the messages of that role
-+        const char * want = h.anchor == ANCHOR_USER  ? "user"
-+                          : h.anchor == ANCHOR_AGENT ? "assistant"
-+                                                     : "tool";
-+        std::vector<size_t> idx;
-+        for (size_t i = 0; i < messages.size(); ++i) {
-+            const auto & m = messages[i];
-+            if (m.contains("role") && m.at("role").is_string() && m.at("role").get<std::string>() == want) {
-+                idx.push_back(i);
-+            }
-+        }
-+
-+        // at=agent with nothing generated yet: the position is the end of the answer this request is
-+        // about to produce. Resolvable only when generation ends, so it is handed on as pending.
-+        if (h.anchor == ANCHOR_AGENT && h.back == 0 &&
-+            (idx.empty() || idx.back() + 1 != messages.size())) {
-+            h.pending_generation = true;
-+            continue;
-+        }
-+
-+        if ((int32_t) idx.size() <= h.back) {
-+            h.why_unresolved = "no such message: only " + std::to_string(idx.size()) + " of that role";
-+            continue;
-+        }
-+        const msg_span sp = message_span(at, idx[idx.size() - 1 - h.back]);
-+        if (sp.end < 0) {
++        const auto it = at.find({h.msg_idx, h.part_idx});
++        if (it == at.end()) {
 +            h.why_unresolved = "message text not found in render";
 +            continue;
 +        }
-+        h.render_off = sp.end;
++        const int64_t len = it->second.end - it->second.beg;
++        h.render_off = it->second.beg + std::min<int64_t>((int64_t) h.char_off, len);
 +    }
 +}
 +
@@ -1285,7 +843,7 @@
 +                           const std::string & render, const std::string & media_marker,
 +                           size_t window_chars) {
 +    for (auto & h : hints) {
-+        if (h.pending_generation || h.render_off < 0) {
++        if (h.render_off < 0) {
 +            continue;
 +        }
 +
@@ -1308,8 +866,8 @@
 +        // A hint names a position in CHARACTERS; a checkpoint lives at a TOKEN boundary, and the
 +        // token that spans the seam is not determined by the text before it alone - it depends on
 +        // what follows, which is precisely the part that has not been written yet. Measured: a
-+        // harness marks the end of its turn right after "</user>"; the cut tokenises to 31 and the
-+        // next turn, which continues "</user><think>", parts from this one at 30 - the shared
++        // hint right after "</user>" at the end of a harness's text; the cut tokenises to 31 and
++        // the next turn, which continues "</user><think>", parts from this one at 30 - the shared
 +        // stretch ends INSIDE the closing tag. A checkpoint at 31 then sits one token beyond the
 +        // divergence and is useless for the roll-back it exists for, while one at 30 costs a
 +        // single extra token of prefill and always works.
@@ -1323,19 +881,14 @@
 +
 +// one compact line per hint, for the journal
 +static std::string describe(const hint & h) {
-+    std::string s = std::string(hint_kind_name(h.kind)) + " at=" + hint_anchor_name(h.anchor);
-+    if (h.anchor != ANCHOR_INLINE && h.back > 0) {
-+        s += "-" + std::to_string(h.back);
-+    }
-+    if (h.off != 0) {
-+        s += " off=" + std::to_string(h.off);
++    std::string s = std::string(hint_kind_name(h.kind)) + " at message " + std::to_string(h.msg_idx);
++    if (h.part_idx > 0) {
++        s += " part " + std::to_string(h.part_idx);
 +    }
 +    if (!h.live) {
 +        s += " (historic)";
 +    }
-+    if (h.pending_generation) {
-+        s += " -> end of generation";
-+    } else if (h.tokens_to_end >= 0) {
++    if (h.tokens_to_end >= 0) {
 +        s += " -> " + std::to_string(h.tokens_to_end) + " tokens before the end";
 +    } else if (h.render_off >= 0) {
 +        s += " -> char " + std::to_string(h.render_off) + " (no token position)";
@@ -1896,20 +1449,13 @@
 +    for (const auto & h : res.hints) {
 +        hs.push_back(json{
 +            {"kind",    hint_kind_name(h.kind)},
-+            {"anchor",  hint_anchor_name(h.anchor)},
-+            {"back",    h.back},
-+            {"off",     h.off},
-+            {"pending", h.pending_generation},
++            {"msg",     h.msg_idx},
 +            {"live",    h.live},
-+            {"src",     h.structured ? "cache_control" : "marker"},
 +            {"to_end",  h.tokens_to_end},
 +            {"why",     h.why_unresolved},
 +        });
 +    }
 +    return json{
-+        {"activated", res.activated},
-+        {"markers",   res.n_markers},
-+        {"structured", res.n_structured},
 +        {"rejected",  res.n_rejected},
 +        {"reject",    res.reject},
 +        {"hints",     hs},
@@ -1928,7 +1474,7 @@
      json oai_body;
  
 +    // [ANALYZER] cache_control breakpoints. A block marked with it ends a prefix the client wants
-+    // cached; here that becomes a position in the converted messages, which the hint channel turns
++    // cached; here that becomes a position in the converted messages, which the analyzer turns
 +    // into a checkpoint (ttl 5m, the default) or a snapshot on disk (ttl 1h).
 +    json bps = json::array();
 +    auto bp_ttl = [](const json & block) -> std::string {
@@ -2070,27 +1616,32 @@
  
  #include <cpp-httplib/httplib.h>
  
-@@ -1615,6 +1616,19 @@
+@@ -1543,7 +1544,8 @@
+     const server_chat_params & opt,
+     std::vector<raw_buffer> & out_files,
+     common_chat_session & out_session,
+-    bool allow_media_marker_parts)
++    bool allow_media_marker_parts,
++    const json * cache_breakpoints)
+ {
+     json llama_params;
+ 
+@@ -1615,6 +1617,14 @@
      }
      // new marker for each request, so the user cannot type it in the message text
      const std::string media_marker = get_media_marker(false);
 +
-+    // [ANALYZER] in-band snapshot hints. Before ANY normalisation and long before the template, so
-+    // that a marker is gone from every later view of the request - including the one the model gets.
-+    // See server-analyzer.h for the grammar and why the secret lives in the system prompt.
-+    server_analyzer::result snap_hints = server_analyzer::scan_and_strip(messages);
-+
-+    // [ANALYZER] structured hints: Anthropic cache_control breakpoints, recorded by the /v1/messages
-+    // conversion against these very messages. No activation needed - see add_structured().
-+    if (body.contains("__cache_breakpoints")) {
-+        const json bps = body.at("__cache_breakpoints");
-+        body.erase("__cache_breakpoints");
-+        server_analyzer::add_structured(snap_hints, bps, messages);
++    // [ANALYZER] Anthropic cache_control breakpoints, recorded by the /v1/messages conversion
++    // against these very messages - so before any normalisation. They come in as an argument, never
++    // from the request body: the server alone decides what becomes a hint.
++    server_analyzer::result snap_hints;
++    if (cache_breakpoints != nullptr) {
++        server_analyzer::add_breakpoints(snap_hints, *cache_breakpoints, messages);
 +    }
      for (auto & msg : messages) {
          std::string role = json_value(msg, "role", std::string());
          if (role != "assistant" && !msg.contains("content")) {
-@@ -1732,7 +1746,88 @@
+@@ -1732,7 +1742,88 @@
      session_params.media_marker = media_marker;
      out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
  
@@ -2116,7 +1667,7 @@
 +    // to be free. A few thousand characters is far more than any merge spans.
 +    const size_t probe_window_chars = 8192;
 +
-+    const bool has_hints = snap_hints.n_markers > 0 || snap_hints.n_structured > 0;
++    const bool has_hints = !snap_hints.hints.empty() || snap_hints.n_rejected > 0;
 +    const bool can_hint  = opt.vocab != nullptr && has_hints;
 +
 +    // [SLOT_EVICT] how many assistant turns this prompt already carries. This is the conversation
@@ -2170,8 +1721,8 @@
 +                                            probe_window_chars);
 +        }
 +        llama_params["snap_hints"] = server_analyzer::to_json(snap_hints);
-+        SRV_INF("[analyzer] activated = %s, %zu hint(s), %d rejected%s%s\n",
-+                snap_hints.activated ? "yes" : "no", snap_hints.hints.size(), snap_hints.n_rejected,
++        SRV_INF("[analyzer] %zu hint(s), %d rejected%s%s\n",
++                snap_hints.hints.size(), snap_hints.n_rejected,
 +                snap_hints.reject.empty() ? "" : ": ", snap_hints.reject.c_str());
 +        for (const auto & h : snap_hints.hints) {
 +            SRV_INF("[analyzer]   %s\n", server_analyzer::describe(h).c_str());
@@ -2180,6 +1731,19 @@
  
      // Reasoning budget: pass parameters through to sampling layer
      {
+@@ -1762,6 +1853,12 @@
+         throw std::invalid_argument("top_logprobs requires logprobs to be set to true");
+     }
+ 
++    // [ANALYZER] the server's own fields, computed above or deliberately left out: a request that
++    // brings them does not get them through
++    for (const char * key : { "snap_hints", "divergence", "n_asst" }) {
++        body.erase(key);
++    }
++
+     // Copy remaining properties to llama_params
+     // This allows user to use llama.cpp-specific params like "mirostat", ... via OAI endpoint.
+     // See "launch_slot_with_task()" for a complete list of params supported by llama.cpp
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
 @@ -210,6 +210,17 @@
@@ -2212,7 +1776,17 @@
  };
  
  // used by /completions endpoint
-@@ -447,6 +463,76 @@
+@@ -409,7 +425,8 @@
+     const server_chat_params & opt,
+     std::vector<raw_buffer> & out_files,
+     common_chat_session & out_session,
+-    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
++    bool allow_media_marker_parts = false, // only for messages built by the server, never from the request
++    const json * cache_breakpoints = nullptr); // Anthropic cache_control, from server_chat_convert_anthropic_to_oai
+ 
+ // used by /embeddings endpoint, content has the same format as a chat message content array
+ server_tokens tokenize_oai_content_array(
+@@ -447,6 +464,76 @@
      uint64_t n_prompt_processed = 0;
      uint64_t n_gen              = 0;
  
@@ -2223,7 +1797,7 @@
 +    int32_t tel_restore_at   = -1;   // checkpoint position the prefill started from
 +    int32_t tel_snap_loaded  = 0;    // tokens restored from a disk snapshot
 +    int32_t tel_snap_saved   = 0;    // tokens covered by a snapshot written during this request
-+    // [ANALYZER] tokens of re-prefill spent to reach an in-band hint that the prefill had passed.
++    // [ANALYZER] tokens of re-prefill spent to reach a cache hint that the prefill had passed.
 +    // 0 = no roll-back was needed; a dropped hint leaves it at 0 and says why in the journal.
 +    int32_t tel_hint_reprefill = 0;
 +    int32_t tel_hints          = 0;   // hints accepted in this request
@@ -2319,7 +1893,7 @@
  #include "common.h"
  #include "fit.h"
  #include "llama.h"
-@@ -331,6 +345,116 @@
+@@ -331,6 +345,107 @@
      // used to determine the slot that has been used the longest
      int64_t t_last_used = -1;
  
@@ -2329,7 +1903,7 @@
 +    int32_t snap_save_n = 0;
 +
 +    // [ANALYZER] positions this prompt has to stop at, ascending, each with what to do there. the
-+    // automatic snapshot (snapshot_plan) is one of them; the rest come from in-band hints. a stop is
++    // automatic snapshot (snapshot_plan) is one of them; the rest come from cache hints. a stop is
 +    // consumed when the prefill reaches it.
 +    struct snap_stop {
 +        int32_t n     = 0;
@@ -2343,16 +1917,11 @@
 +    // does not evict them while the slot still holds the content, and the eviction dump writes them
 +    // out. metadata, so it survives the roll-back that erases the checkpoints themselves.
 +    std::vector<int32_t> ckpt_pinned;
-+    // [ANALYZER] positions of HISTORIC hints (markers carried along from earlier turns) at which a
++    // [ANALYZER] positions of HISTORIC hints (breakpoints carried along from earlier turns) at which a
 +    // checkpoint happens to exist. Soft: the cap takes them before ordinary anchors' pins are
 +    // considered untouchable, but after every unpinned one - a fork back to that turn is possible,
 +    // just not declared for the next turn. Never a stop, never a roll-back.
 +    std::vector<int32_t> ckpt_pinned_soft;
-+    // [ANALYZER] a live `ckpt at=agent` with nothing generated yet: the harness says it resumes at
-+    // the end of this answer. Nothing to write - the live state sits there - but the eviction dump
-+    // has to keep that state, whatever the probe computed.
-+    bool hint_gen_ckpt = false;
-+
 +    // [PROBE] checkpoint positions computed for THIS request from the template probe. Unlike pins
 +    // these are not a declaration and do not go to disk on eviction - they are recomputed every turn,
 +    // which is the point: they follow the template, not a memory of past turns.
@@ -2372,7 +1941,7 @@
 +    // them - a harness whose next prompt the template cannot predict (it rewrites its own history,
 +    // or wraps it in one message). After two of those the probe stops placing anything for this slot
 +    // and the end anchor carries it, because a wrong position costs a checkpoint slot and buys
-+    // nothing. The hint channel is what such a harness has instead.
++    // nothing. A cache_control breakpoint is what such a harness has instead.
 +    int32_t probe_kind     = -1;
 +    int32_t probe_miss     = 0;
 +    // [PROBE] consecutive follow-ups that were a PURE APPEND and used none of the candidates.
@@ -2393,10 +1962,6 @@
 +    // otherwise cost a checkpoint per turn forever. Two turns without a hit retire it.
 +    int32_t div_unused     = 0;
 +    bool    probe_complete = false;   // was the last prediction drawn from a complete candidate set
-+
-+    // [ANALYZER] a hint that addresses the answer this request is about to produce (at=agent with
-+    // nothing generated yet): saved when generation ends, where the live state already sits.
-+    bool snap_hint_at_gen = false;
 +
 +    // set snap_save_n to the next pending stop, or 0
 +    void snap_stops_advance() {
@@ -2436,7 +2001,7 @@
      // generation props
      int32_t n_ctx   = 0;  // context size per slot
      int32_t n_keep  = 0;
-@@ -406,21 +530,173 @@
+@@ -406,21 +521,171 @@
              prompt_cache.states.pop_back();
              return false;
          }
@@ -2487,7 +2052,7 @@
 +    // it to name a file after an entry without a live sequence to ask.
 +    //
 +    // Versioned and tolerant: an unknown version is ignored, not trusted.
-+    static constexpr uint32_t SESSION_VERSION = 1;
++    static constexpr uint32_t SESSION_VERSION = 2;
 +
 +    std::vector<uint8_t> session_save() const {
 +        std::vector<uint8_t> b;
@@ -2510,7 +2075,6 @@
 +        i32(div_unused);
 +        i32(probe_done ? 1 : 0);
 +        i32(probe_complete ? 1 : 0);
-+        i32(hint_gen_ckpt ? 1 : 0);
 +        for (int k = 0; k < 4; ++k) {
 +            i32(var_hits[k]);
 +        }
@@ -2529,7 +2093,7 @@
 +        bool    ok      = false;
 +        int32_t n_state = 0;
 +        int32_t n_asst  = 0;
-+        bool    pinned  = false;   // a hint declared a position or the end of an answer
++        bool    pinned  = false;   // a hint declared a position
 +    };
 +
 +    void session_load(const std::vector<uint8_t> & b) {
@@ -2563,7 +2127,7 @@
 +        const int32_t n_asst_  = i32();
 +        const int32_t prompt_last = i32();
 +        const int32_t kind = i32(), miss = i32(), app = i32(), doff = i32(), dun = i32();
-+        const bool done = i32() != 0, complete = i32() != 0, gen_ckpt = i32() != 0;
++        const bool done = i32() != 0, complete = i32() != 0;
 +        int32_t hits[4];
 +        for (int k = 0; k < 4; ++k) {
 +            hits[k] = i32();
@@ -2588,7 +2152,7 @@
 +        info.ok      = true;
 +        info.n_state = n_state_;
 +        info.n_asst  = n_asst_;
-+        info.pinned  = !pinned.empty() || gen_ckpt;
++        info.pinned  = !pinned.empty();
 +        if (into) {
 +            into->snap_prompt_last = prompt_last;
 +            into->probe_kind       = kind;
@@ -2598,7 +2162,6 @@
 +            into->div_unused       = dun;
 +            into->probe_done       = done;
 +            into->probe_complete   = complete;
-+            into->hint_gen_ckpt    = gen_ckpt;
 +            for (int k = 0; k < 4; ++k) {
 +                into->var_hits[k] = hits[k];
 +            }
@@ -2612,7 +2175,7 @@
      void prompt_clear() {
          SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
  
-@@ -884,6 +1160,8 @@
+@@ -884,6 +1149,8 @@
              {"n_ctx",         n_ctx},
              {"speculative",   can_speculate()},
              {"is_processing", is_processing()},
@@ -2621,7 +2184,7 @@
          };
  
          const auto & ptask = task ? task : task_prev;
-@@ -955,6 +1233,98 @@
+@@ -955,6 +1222,98 @@
      }
  };
  
@@ -2720,7 +2283,7 @@
  // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
  // returns 0 on success
  static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
-@@ -1148,6 +1518,7 @@
+@@ -1148,6 +1507,7 @@
      }
  
      ~server_context_impl() {
@@ -2728,7 +2291,7 @@
          if (!sleeping) {
              // destroy() is already called when entering sleeping state
              // we don't call it again here to avoid double free
-@@ -1230,6 +1601,79 @@
+@@ -1230,6 +1590,79 @@
  
      server_slot_sched slot_sched;
  
@@ -2808,7 +2371,7 @@
      std::string model_name; // name of the loaded model, to be used by API
      std::set<std::string> model_aliases; // additional names for the model
      std::set<std::string> model_tags;    // informational tags
-@@ -1279,6 +1723,14 @@
+@@ -1279,6 +1712,14 @@
                  // note: for sleeping == false, event is emitted by load_model()
              }
              SRV_INF("%s", "server is entering sleeping state\n");
@@ -2823,7 +2386,7 @@
              destroy();
          } else {
              SRV_INF("%s", "server is exiting sleeping state\n");
-@@ -1331,6 +1783,14 @@
+@@ -1331,6 +1772,14 @@
          const bool is_resume = sleeping;
  
          params_base = params;
@@ -2838,7 +2401,7 @@
          const auto output_limits = server_output_limits(params_base);
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
-@@ -1572,6 +2032,169 @@
+@@ -1572,6 +2021,169 @@
          // Necessary similarity of prompt for slot selection
          slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
  
@@ -3008,7 +2571,7 @@
          const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
  
          {
-@@ -1616,11 +2239,6 @@
+@@ -1616,11 +2228,6 @@
          SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                  params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
  
@@ -3020,7 +2583,7 @@
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
              slots.emplace_back();
-@@ -1780,6 +2398,15 @@
+@@ -1780,6 +2387,15 @@
              params_base.cache_idle_slots = false;
          }
  
@@ -3036,7 +2599,7 @@
          if (params_base.cache_ram_mib != 0) {
              if (params_base.cache_ram_mib < 0) {
                  SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-@@ -1790,6 +2417,12 @@
+@@ -1790,6 +2406,12 @@
  
              prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
  
@@ -3049,7 +2612,7 @@
              if (!params_base.cache_disk_path.empty()) {
                  const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
  
-@@ -1935,7 +2568,9 @@
+@@ -1935,7 +2557,9 @@
                  /* media_path            */ params_base.media_path,
                  /* media_allow_private   */ params_base.media_allow_private_urls,
                  /* force_pure_content    */ params_base.force_pure_content_parser,
@@ -3060,7 +2623,7 @@
              };
  
              {
-@@ -1963,34 +2598,2651 @@
+@@ -1963,34 +2587,2604 @@
              }
          }
  
@@ -3803,11 +3366,11 @@
 +    void snapshot_dump_slot(server_slot & slot) {
 +        SLT_DBG(slot, "[snapshot] dump check: n = %zu, assistant turns = %d, pins = %zu\n",
 +                slot.prompt.tokens.size(), slot.n_asst, slot.ckpt_pinned.size());
-+        // [ANALYZER] a pinned position is a declaration, not a guess: the harness said it will come
++        // [ANALYZER] a pinned position is a declaration, not a guess: the client said it will come
 +        // back here. It therefore does not have to earn its way past the class gate - that gate
 +        // exists to keep us from writing gigabytes for one-off requests, and a pin is the opposite of
 +        // a one-off.
-+        const bool have_pins = !slot.ckpt_pinned.empty() || slot.hint_gen_ckpt;
++        const bool have_pins = !slot.ckpt_pinned.empty();
 +
 +        if (snapshot_path.empty() || slot.prompt.tokens.size() == 0) {
 +            return;
@@ -3911,7 +3474,7 @@
 +    }
 +
 +    // ---------------------------------------------------------------------------------------------
-+    // [ANALYZER] in-band hints: from a resolved token position to something that actually happens
++    // [ANALYZER] cache hints: from a resolved token position to something that actually happens
 +    // ---------------------------------------------------------------------------------------------
 +    //
 +    // A hint names a position in THIS prompt. Whether it can be honoured depends on where the prefill
@@ -3999,7 +3562,7 @@
 +
 +        int32_t floor = -1;
 +        for (const auto & h : slot.task->snap_hints) {
-+            if (h.pending || !h.live || h.n_tokens <= 0 || h.n_tokens >= n_prompt) {
++            if (!h.live || h.n_tokens <= 0 || h.n_tokens >= n_prompt) {
 +                continue;   // a historic hint never buys a position back
 +            }
 +            const int32_t H = snapshot_align_media(slot.task->tokens, h.n_tokens);
@@ -4114,13 +3677,11 @@
 +    // fold the automatic snapshot position and this request's hints into one ascending stop list
 +    void snap_hints_plan(server_slot & slot, int32_t n_past, int32_t auto_snap_n) {
 +        slot.snap_stops.clear();
-+        slot.snap_hint_at_gen = false;
 +        // [ANALYZER] pins are this request's declarations, rebuilt every time. The previous request's
-+        // pins have done their work by now - the picker has already resumed on them - and a marker
-+        // the harness still carries re-declares its position below, as a soft pin once it is history.
++        // pins have done their work by now - the picker has already resumed on them - and a breakpoint
++        // the client still carries re-declares its position below, as a soft pin once it is history.
 +        slot.ckpt_pinned.clear();
 +        slot.ckpt_pinned_soft.clear();
-+        slot.hint_gen_ckpt = false;
 +
 +        auto add_stop = [&](int32_t n, bool snap, bool ckpt, bool hinted) {
 +            for (auto & st : slot.snap_stops) {
@@ -4306,24 +3867,6 @@
 +            const llama_tokens toks = snapshot_key_tokens(slot.task->tokens);
 +
 +            for (const auto & h : slot.task->snap_hints) {
-+                if (h.pending) {
-+                    // at=agent with nothing generated yet: the position is the end of the answer this
-+                    // request produces, where the live state will already sit - nothing to plan here.
-+                    // `snap` writes the file when generation ends; `ckpt` has nothing to write, it
-+                    // tells the eviction dump which state to keep. A `ckpt` used to become a file
-+                    // here, kind ignored - 2 GB of SSD at 100k tokens that nobody asked for.
-+                    if (!h.live) {
-+                        continue;   // an old "at=agent" in history: that answer exists, nothing pending
-+                    }
-+                    if (h.kind == 0) {
-+                        slot.snap_hint_at_gen = true;
-+                    } else {
-+                        slot.hint_gen_ckpt = true;
-+                    }
-+                    slot.stats.tel_hints++;
-+                    SLT_INF(slot, "[hint] %s: armed for the end of generation\n", h.desc.c_str());
-+                    continue;
-+                }
 +                if (h.n_tokens <= 0 || h.n_tokens >= n_prompt) {
 +                    SLT_WRN(slot, "[hint] %s: dropped, outside this prompt (1..%d)\n", h.desc.c_str(), n_prompt - 1);
 +                    slot.stats.tel_hints_dropped++;
@@ -4413,33 +3956,6 @@
 +        slot.snap_stops_advance();
 +    }
 +
-+    // [ANALYZER] at=agent with nothing generated yet names the end of the answer this request
-+    // produces. That is where the live state sits the moment generation stops, so this is the
-+    // cheapest snapshot there is: no roll-back, no re-prefill, nothing to plan. It is also the
-+    // position a harness that echoes reasoning back resumes from, which is why it is worth naming.
-+    void snap_hint_gen_save(server_slot & slot) {
-+        if (!slot.snap_hint_at_gen) {
-+            return;
-+        }
-+        slot.snap_hint_at_gen = false;
-+        if (snapshot_path.empty() || slot.task == nullptr) {
-+            return;
-+        }
-+        // a POSITION converted back to a TOKEN COUNT - with images in the prompt the two differ, and
-+        // a file named by the position would claim less than its state holds
-+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-+        const int32_t   n       = pos_max < 0 ? 0 :
-+                                  (int32_t) std::min(slot.prompt.tokens.size_up_to_pos(pos_max + 1), slot.prompt.tokens.size());
-+        if (n <= 0) {
-+            return;
-+        }
-+        if (snapshot_save(slot, slot.prompt.tokens, n)) {
-+            slot.snap_cover = std::max(slot.snap_cover, n);
-+            slot.stats.tel_snap_saved = n;
-+            SLT_INF(slot, "[hint] snapshot at the end of generation: %d tokens\n", n);
-+        }
-+    }
-+
 +    // [ANALYZER] Anthropic's cache_creation_input_tokens: the prompt tokens this request put into a
 +    // cache at a cache_control breakpoint - from what was reused up to the deepest breakpoint that was
 +    // actually honoured: a checkpoint sits there (ttl 5m), or a snapshot covers it (ttl 1h). A
@@ -4451,7 +3967,7 @@
 +        }
 +        int32_t best = 0;
 +        for (const auto & h : slot.task->snap_hints) {
-+            if (!h.structured || h.n_tokens <= 0 || h.n_tokens <= best) {
++            if (h.n_tokens <= 0 || h.n_tokens <= best) {
 +                continue;
 +            }
 +            bool done = false;
@@ -5730,7 +5246,7 @@
      }
  
      std::vector<server_slot_info> get_slot_infos() const {
-@@ -2117,10 +5369,13 @@
+@@ -2117,10 +5311,13 @@
  
                  if (params_base.kv_unified) {
                      // [TAG_IDLE_SLOT_CLEAR]
@@ -5745,7 +5261,7 @@
      }
  
      // call only when the task is sure to launch on the slot
-@@ -2133,7 +5388,32 @@
+@@ -2133,7 +5330,32 @@
  
          const auto lora = get_task_lora(task);
  
@@ -5779,7 +5295,7 @@
              slot.prompt_clear();
  
              // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-@@ -2143,13 +5423,43 @@
+@@ -2143,13 +5365,43 @@
  
                  SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
  
@@ -5824,7 +5340,7 @@
  
          SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
      }
-@@ -2173,8 +5483,7 @@
+@@ -2173,8 +5425,7 @@
  
              if (slot.prompt.n_tokens() > 0) {
                  SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
@@ -5834,7 +5350,7 @@
  
                  res = true;
  
-@@ -2396,6 +5705,16 @@
+@@ -2396,6 +5647,16 @@
              send_partial_response(slot, {}, false, true);
          }
  
@@ -5851,7 +5367,7 @@
          // reset server kill-switch counter
          n_empty_consecutive = 0;
  
-@@ -2641,6 +5960,7 @@
+@@ -2641,6 +5902,7 @@
          res->n_decoded             = slot.stats.n_gen;
          res->n_prompt_tokens       = slot.task->n_tokens();
          res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
@@ -5859,7 +5375,7 @@
          res->post_sampling_probs   = slot.task->params.post_sampling_probs;
  
          res->verbose           = slot.task->params.verbose;
-@@ -2702,6 +6022,7 @@
+@@ -2702,6 +5964,7 @@
          res->n_decoded             = slot.stats.n_gen;
          res->n_prompt_tokens       = slot.task->n_tokens();
          res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
@@ -5867,7 +5383,7 @@
          res->n_tokens_cached       = slot.prompt.n_tokens();
          res->has_new_line          = slot.has_new_line;
          res->stopping_word         = slot.stopping_word;
-@@ -2963,7 +6284,10 @@
+@@ -2963,7 +6226,10 @@
              // keep the state that the child task is about to overwrite
              if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                  prompt_cache->update();
@@ -5878,7 +5394,7 @@
  
              int id_child = parent_task.child_tasks[idx].id;
              if (!launch_slot_with_task(*slot, std::move(parent_task.child_tasks[idx]))) {
-@@ -2985,6 +6309,168 @@
+@@ -2985,6 +6251,168 @@
      }
  
      // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -5886,7 +5402,7 @@
 +    //
 +    //   4  an ordinary position on a one-shot slot past its grace window.
 +    //   3  an ordinary position on a slot holding a conversation.
-+    //   2  a position a marker still in the prompt names, declared on an earlier turn.
++    //   2  a position a breakpoint still in the prompt names, declared on an earlier turn.
 +    //   1  a position we ACTIVELY set: computed by the probe, retained from an earlier turn because
 +    //      this prompt still names it, or declared by a live hint. This is where the next turn
 +    //      resumes; losing it is not a degradation, it is the loss of the slot's continuation.
@@ -5899,7 +5415,7 @@
 +            return 1;   // declared by a live hint, or placed/retained for the next turn
 +        }
 +        if (std::find(slot.ckpt_pinned_soft.begin(), slot.ckpt_pinned_soft.end(), n) != slot.ckpt_pinned_soft.end()) {
-+            return 2;   // a marker still in the prompt names this position, from an earlier turn
++            return 2;   // a breakpoint still in the prompt names this position, from an earlier turn
 +        }
 +        // [SLOT_EVICT] taking the class off the prompt made "is this a conversation" true for
 +        // nearly every occupied slot, which would have collapsed the old rank 2 into everything.
@@ -5941,7 +5457,7 @@
 +    //
 +    //   4  an ordinary position on a one-shot slot past its grace window - taken first.
 +    //   3  an ordinary position on a slot holding a conversation.
-+    //   2  a position a marker still in the prompt names, declared on an earlier turn.
++    //   2  a position a breakpoint still in the prompt names, declared on an earlier turn.
 +    //   1  a position we ACTIVELY set: computed by the probe, retained because this prompt still
 +    //      names it, or declared by a live hint. This is where the next turn resumes; losing it is
 +    //      not a degradation, it is the loss of the slot's continuation - so it is handled as what
@@ -6047,7 +5563,7 @@
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
-@@ -2998,7 +6484,15 @@
+@@ -2998,7 +6426,15 @@
                  --it;
                  const auto & cur = **it;
  
@@ -6063,7 +5579,7 @@
                      cur.id_task == id_task ||
                      it == slot.prompt.checkpoints.begin() ||
                      cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
-@@ -3017,13 +6511,48 @@
+@@ -3017,13 +6453,48 @@
          }
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -6117,7 +5633,7 @@
          }
  
          // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-@@ -3049,10 +6578,13 @@
+@@ -3049,10 +6520,13 @@
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -6135,7 +5651,7 @@
  
          slot.prompt.checkpoints.push_back(std::move(ckpt));
  
-@@ -3060,6 +6592,9 @@
+@@ -3060,6 +6534,9 @@
                  "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                  (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                  cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -6145,7 +5661,7 @@
      }
  
      // checkpoints are appended to the slot save file, after the llama state payload
-@@ -3113,12 +6648,20 @@
+@@ -3113,12 +6590,20 @@
          }
          const uint32_t magic   = SLOT_CKPT_MAGIC;
          const uint32_t version = SLOT_CKPT_VERSION;
@@ -6167,7 +5683,7 @@
              ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
              ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
              ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-@@ -3310,7 +6853,18 @@
+@@ -3310,7 +6795,18 @@
  
                      const int id_task = task.id;
  
@@ -6187,7 +5703,7 @@
  
                      server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
  
-@@ -3344,6 +6898,60 @@
+@@ -3344,6 +6840,60 @@
                          }
                      }
  
@@ -6248,7 +5764,7 @@
                      // the task is not deferred past this point
                      if (plan.update_cache && prompt_cache) {
                          update_prompt_cache(*slot, task);
-@@ -3381,6 +6989,45 @@
+@@ -3381,6 +6931,45 @@
                      // release slot linked with the task id
                      for (auto & slot : slots) {
                          if (slot.task && slot.task->id == task.id_target) {
@@ -6294,7 +5810,7 @@
                              slot.release();
                              break;
                          }
-@@ -3494,7 +7141,19 @@
+@@ -3494,7 +7083,19 @@
                              n_idle_slots++;
                          }
  
@@ -6315,7 +5831,7 @@
                      }
                      SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
  
-@@ -3874,6 +7533,11 @@
+@@ -3874,6 +7475,11 @@
                  return; // skip further processing
  
              } else {
@@ -6327,7 +5843,7 @@
                  SRV_DBG("%s", "posting NEXT_RESPONSE\n");
  
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-@@ -4364,7 +8028,7 @@
+@@ -4364,7 +7970,7 @@
  
              iterate(order, [&](server_slot & slot) {
                  if (!add_ok || batch.size() >= n_batch) {
@@ -6336,7 +5852,7 @@
                  }
  
                  if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-@@ -4454,6 +8118,175 @@
+@@ -4454,6 +8060,175 @@
                          }*/
  
                          // keep track how many tokens we can reuse from the previous state
@@ -6512,7 +6028,7 @@
                          int n_past = 0;
  
                          // empty prompt passed -> release the slot and send empty response
-@@ -4461,6 +8294,7 @@
+@@ -4461,6 +8236,7 @@
                              SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
  
                              slot.print_timings();
@@ -6520,7 +6036,7 @@
                              send_final_response(slot);
                              slot.release();
  
-@@ -4672,8 +8506,10 @@
+@@ -4672,8 +8448,10 @@
                                      const auto & cur = *reuse.ckpt;
  
                                      // restore the context checkpoint
@@ -6533,7 +6049,7 @@
                                          if (cur.id_task != -1) {
                                              GGML_ABORT("failed to restore context checkpoint\n");
                                          }
-@@ -4682,9 +8518,21 @@
+@@ -4682,9 +8460,21 @@
                                          reuse = {};
                                      } else {
                                          // restore the draft's speculative state
@@ -6556,7 +6072,7 @@
                                      }
                                  }
  
-@@ -4711,6 +8559,74 @@
+@@ -4711,6 +8501,74 @@
                              }
                          }
  
@@ -6631,7 +6147,7 @@
                          // [TAG_PROMPT_LOGITS]
                          if (n_past == slot.task->n_tokens() && n_past > 0) {
                              SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
-@@ -4723,6 +8639,8 @@
+@@ -4723,6 +8581,8 @@
  
                          metrics.add_prompt_cached(n_past);
  
@@ -6640,7 +6156,7 @@
                          slot.prompt.tokens.keep_first(n_past);
  
                          // this is to signal the client that the request has started processing
-@@ -4798,15 +8716,23 @@
+@@ -4798,15 +8658,23 @@
                      // make checkpoints only for completion tasks
                      do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
  
@@ -6673,7 +6189,7 @@
  
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
                      if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
-@@ -4817,6 +8743,41 @@
+@@ -4817,6 +8685,41 @@
  
                      bool has_mtmd = false;
  
@@ -6715,7 +6231,7 @@
                      // check if we should process the mtmd chunk
                      while (true) {
                          auto cur_token_idx = slot.prompt.n_tokens();
-@@ -4889,6 +8850,12 @@
+@@ -4889,6 +8792,12 @@
                              break;
                          }
  
@@ -6728,7 +6244,7 @@
                          // if this is an alora request with pre-invocation
                          // tokens that are not cached, we need to stop filling
                          // this batch at those pre-invocation tokens.
-@@ -4908,33 +8875,23 @@
+@@ -4908,33 +8817,23 @@
                          slot.set_batch_decision(batch, slot.prompt.n_tokens());
                          slot.prompt.tokens.push_back(cur_tok);
  
@@ -6771,7 +6287,7 @@
                                  break;
                              }
                          }
-@@ -4970,8 +8927,13 @@
+@@ -4970,8 +8869,13 @@
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -6787,7 +6303,7 @@
                              do_checkpoint = false;
                          }
                      }
-@@ -4988,8 +8950,36 @@
+@@ -4988,8 +8892,36 @@
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
@@ -6824,7 +6340,7 @@
                              slot.prompt.checkpoints.empty() ||
                              is_last_user_message || near_prompt_end ||
                              n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
-@@ -4998,8 +8988,12 @@
+@@ -4998,8 +8930,12 @@
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                      //       yet processed and therefore it is not part of the checkpoint.
                      if (do_checkpoint) {
@@ -6838,7 +6354,7 @@
                  }
  
                  if (!slot_batched) {
-@@ -5356,6 +9350,12 @@
+@@ -5356,6 +9292,12 @@
                  // prompt evaluated for next-token prediction
                  slot.state = SLOT_STATE_GENERATING;
  
@@ -6851,25 +6367,23 @@
                  if (slot.can_speculate()) {
                      common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                  }
-@@ -5405,6 +9405,8 @@
+@@ -5405,6 +9347,7 @@
              if (!process_token(result, slot)) {
                  // release slot because of stop condition
                  slot.print_timings();
-+                snap_hint_gen_save(slot);
 +                telemetry_write(slot);
                  send_final_response(slot);
                  slot.release();
  
-@@ -5549,6 +9551,8 @@
+@@ -5549,6 +9492,7 @@
  
                  if (!process_token(result, slot)) {
                      slot.print_timings();
-+                snap_hint_gen_save(slot);
 +                telemetry_write(slot);
                      send_final_response(slot);
                      slot.release();
  
-@@ -5703,6 +9707,8 @@
+@@ -5703,6 +9647,8 @@
  void server_context::start_loop() {
      auto & params = impl->params_base;
      impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
@@ -6878,46 +6392,39 @@
  }
  
  void server_context::terminate() {
-@@ -5886,6 +9892,124 @@
+@@ -5886,6 +9832,117 @@
              task.id = rd.get_new_id();
  
              task.tokens = std::move(inputs[i]);
 +
++            // [ANALYZER] snap_hints, n_asst and divergence are the chat parser's own fields
++            // (oaicompat_chat_params_parse drops them from the request). Anything else that carries
++            // them - a raw /completion - is a client writing them itself, and they are ignored.
++            const bool from_chat = chat_session.has_template();
++
 +            // [ANALYZER] turn the character offsets the analyzer resolved against the render into
 +            // token positions. Only for the first input: hints come from the chat path, which
 +            // renders exactly one prompt.
-+            if (i == 0 && data.contains("snap_hints")) {
++            if (i == 0 && from_chat && data.contains("snap_hints")) {
 +                const json & sh = data.at("snap_hints");
 +                for (const auto & hj : json_value(sh, "hints", json::array())) {
 +                    snap_hint h;
-+                    h.kind    = json_value(hj, "kind", std::string("snap")) == "ckpt" ? 1 : 0;
-+                    h.structured = json_value(hj, "src", std::string()) == "cache_control";
-+                    h.pending = json_value(hj, "pending", false);
-+                    h.live    = json_value(hj, "live", true);
++                    h.kind = json_value(hj, "kind", std::string("snap")) == "ckpt" ? 1 : 0;
++                    h.live = json_value(hj, "live", true);
 +                    // The analyzer answers in a distance from the END of the prompt, so the
 +                    // position is formed here with the token count the server itself built - the
-+                    // one that knows about media. `off` moves the position forward in tokens, so
-+                    // it moves the distance the other way.
++                    // one that knows about media.
 +                    const int64_t to_end = json_value(hj, "to_end", (int64_t) -1);
-+                    const int32_t off    = json_value(hj, "off", 0);
-+                    if (!h.pending) {
-+                        h.n_tokens = to_end < 0
-+                            ? -1
-+                            : (int32_t) std::max<int64_t>(0, (int64_t) task.tokens.size() - to_end + off);
-+                    }
-+                    // a 1h cache_control breakpoint that cannot be a file still gets a checkpoint
-+                    if (h.structured && h.kind == 0 && !h.pending &&
-+                        (params.snapshot_path.empty() || h.n_tokens < params.snapshot_min_tokens)) {
++                    h.n_tokens = to_end < 0
++                        ? -1
++                        : (int32_t) std::max<int64_t>(0, (int64_t) task.tokens.size() - to_end);
++                    // a 1h breakpoint that cannot be a file still gets a checkpoint
++                    if (h.kind == 0 && (params.snapshot_path.empty() || h.n_tokens < params.snapshot_min_tokens)) {
 +                        h.kind = 1;
 +                    }
-+                    const std::string where = h.pending    ? "end of generation"
-+                                            : h.n_tokens < 0 ? "UNRESOLVED"
-+                                                             : std::to_string(h.n_tokens);
-+                    const int32_t back = json_value(hj, "back", 0);
-+                    const std::string anchor = json_value(hj, "anchor", std::string("?"))
-+                                             + (back > 0 ? "-" + std::to_string(back) : "");
-+                    h.desc = string_format("%s at=%s%s -> %s",
-+                            h.kind ? "ckpt" : "snap", anchor.c_str(), h.live ? "" : " (historic)", where.c_str());
++                    h.desc = string_format("%s at message %d%s -> %s",
++                            h.kind ? "ckpt" : "snap", json_value(hj, "msg", 0), h.live ? "" : " (historic)",
++                            h.n_tokens < 0 ? "UNRESOLVED" : std::to_string(h.n_tokens).c_str());
 +                    SRV_INF("[analyzer] %s (prompt has %d tokens)\n", h.desc.c_str(), (int) task.tokens.size());
 +                    task.snap_hints.push_back(std::move(h));
 +                }
@@ -6926,12 +6433,12 @@
 +            // [SLOT_EVICT] the conversation class of this prompt, counted by the chat-params
 +            // builder. A raw /completion has no messages and stays 0, which is right: it is a
 +            // one-shot.
-+            task.n_asst = json_value(data, "n_asst", 0);
++            task.n_asst = from_chat ? json_value(data, "n_asst", 0) : 0;
 +
 +            // [PROBE] the divergence points of the next prompt, as token positions. A point at the
 +            // very end of the render means the next prompt is a pure append: nothing to check-point,
 +            // the live state is the resume point.
-+            if (i == 0 && data.contains("divergence")) {
++            if (i == 0 && from_chat && data.contains("divergence")) {
 +                const json & dv = data.at("divergence");
 +
 +                // The probe answers in offsets from the END of the prompt, so the position is
@@ -7003,21 +6510,27 @@
              task.params = server_schema::eval_llama_cmpl_schema(
                      ctx_server.vocab,
                      params,
-@@ -6906,7 +11030,13 @@
+@@ -6906,7 +10963,8 @@
      this->post_anthropic_messages = [this](const server_http_req & req) {
          auto res = create_response();
          std::vector<raw_buffer> files;
 -        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
-+        json cache_breakpoints;
++        json cache_breakpoints = json::array();
 +        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), &cache_breakpoints);
-+        // [ANALYZER] cache_control breakpoints travel next to the converted body, like
-+        // __metadata_user_id; oaicompat_chat_params_parse() takes them out again
-+        if (!cache_breakpoints.empty()) {
-+            body["__cache_breakpoints"] = std::move(cache_breakpoints);
-+        }
          SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
          SRV_DBG("converted request: %s\n", body.dump().c_str());
          common_chat_session session;
+@@ -6915,7 +10973,9 @@
+             body,
+             meta->chat_params,
+             files,
+-            session);
++            session,
++            false,
++            &cache_breakpoints);
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
 @@ -35,6 +35,9 @@
@@ -7261,21 +6774,19 @@
  #include "mtmd-helper.h"
  
  
-@@ -169,9 +171,27 @@
+@@ -169,9 +171,25 @@
          bool filter_tool_calls = false);
  };
  
-+// [ANALYZER] one in-band snapshot hint, resolved to a token position. Produced in the request
++// [ANALYZER] one cache hint (a cache_control breakpoint), resolved to a token position. Produced in the request
 +// handler (where the render and the tokenizer are both in reach) and carried to the slot, which is
 +// the only place that knows whether the position is still reachable and what it costs to get there.
 +struct snap_hint {
 +    int32_t     kind     = 0;     // 0 = snapshot (disk, persistent), 1 = checkpoint (slot, volatile)
 +    int32_t     n_tokens = -1;    // resolved position, in prompt tokens; -1 = not resolved
-+    bool        pending  = false; // at=agent with nothing generated yet: resolve at end of generation
-+    bool        live     = true;  // the marker stands after the last assistant turn (current statement);
-+                                  // false = carried along in history: keep, never buy back
++    bool        live     = true;  // the breakpoint stands after the last assistant turn (current
++                                  // statement); false = carried along in history: keep, never buy back
 +    std::string desc;             // one line for the journal and the telemetry
-+    bool        structured = false; // from Anthropic cache_control, not from an in-band marker
 +};
 +
  struct server_task {
@@ -7289,7 +6800,7 @@
      // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
      size_t index = 0; // used when there are multiple prompts (batch request)
  
-@@ -191,6 +211,39 @@
+@@ -191,6 +209,39 @@
      task_params   params;
      server_tokens tokens;
  
@@ -7298,7 +6809,7 @@
 +    // so losing the slot cannot lose the class. See server-common.cpp for why that matters.
 +    int32_t n_asst = 0;
 +
-+    // [ANALYZER] in-band snapshot hints of this request, already resolved to token positions
++    // [ANALYZER] cache hints of this request, already resolved to token positions
 +    std::vector<snap_hint> snap_hints;
 +
 +    // [PROBE] token positions where the NEXT prompt of this conversation will diverge from this one,
@@ -7329,7 +6840,7 @@
      // only used by CLI, this allow tokenizing CLI inputs on server side
      // we need this because mtmd_context and vocab are not accessible outside of server_context
      bool                    cli = false;
-@@ -428,6 +481,7 @@
+@@ -428,6 +479,7 @@
      int32_t n_decoded;
      int32_t n_prompt_tokens;
      int32_t n_prompt_tokens_cache;
@@ -7337,7 +6848,7 @@
      int32_t n_tokens_cached;
      bool has_new_line;
      std::string stopping_word;
-@@ -497,6 +551,7 @@
+@@ -497,6 +549,7 @@
      int32_t n_decoded;
      int32_t n_prompt_tokens;
      int32_t n_prompt_tokens_cache;
@@ -7345,14 +6856,14 @@
  
      bool post_sampling_probs;
      bool is_progress = false;
-@@ -707,3 +762,4 @@
+@@ -707,3 +760,4 @@
          return new server_task_result_router(*this);
      }
  };
 +
 --- a/tools/server/tests-snap/README.md
 +++ b/tools/server/tests-snap/README.md
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,121 @@
 +# Test bed
 +
 +The LLM is **simulated**: assistant replies are made up by the driver rather than
@@ -7373,12 +6884,9 @@
 +
 +## What it checks
 +
-+Two levels, and the token level is the one that matters:
-+
-+| | |
-+|---|---|
-+| **text** | what the template renders, whether markers vanish without a trace, and whether a harness *with* the hint channel renders byte-identically to one without |
-+| **token** | where two consecutive prompts actually part — computed independently of the server via `/apply-template` + `/tokenize`, then held against what the probe predicted |
++Where two consecutive prompts actually part — computed independently of the server via
++`/apply-template` + `/tokenize`, then held against what the probe predicted, or where a
++`cache_control` breakpoint put a checkpoint.
 +
 +Per follow-up turn:
 +
@@ -7388,7 +6896,6 @@
 +| **B prediction** | the real divergence is among the candidates the probe considered |
 +| **C convergence** | from the third follow-up on, exactly one checkpoint is placed |
 +| **D giving up** | a harness the template cannot predict silences the probe after two misses |
-+| **E text** | render and tokens are identical with and without the hint channel |
 +
 +## Harness types
 +
@@ -7398,7 +6905,9 @@
 +`preserve` · `strip` · `last-only` · `wrapped` (whole history in one message) ·
 +`tools` · `tools-think` · `seam` (prompt end gets re-tokenized as it grows) ·
 +`rewrite` (summarises its own history) · `mixed` (switches policy mid-conversation) ·
-+`wrapped-hint` (`wrapped`, but declaring where it resumes) ·
++`wrapped-hint` (`wrapped` over `/v1/messages`, declaring where it resumes with a
++`cache_control` breakpoint; its checkpoint may sit one token before the divergence, the
++deliberate back-off of a hint) ·
 +`toolloop` (a **real** tool loop: nine tool results, each its own request, then a user turn) ·
 +`mid-system` (a system message before every user turn — needs a template that renders one
 +there; the model's own may refuse it)
@@ -7410,8 +6919,8 @@
 +is longer than `--ctx-checkpoints` on purpose: the position has to survive the cap.
 +
 +`wrapped` and `rewrite` are unpredictable by construction — what is asked of the probe
-+there is not accuracy but **giving up**, and the hint channel is the remedy. The pair
-+`wrapped` / `wrapped-hint` is the case for the channel: same harness, one line of
++there is not accuracy but **giving up**, and a `cache_control` breakpoint is the remedy. The pair
++`wrapped` / `wrapped-hint` is the case for it: same harness, one breakpoint of
 +difference.
 +
 +## Templates
@@ -7424,18 +6933,18 @@
 +the one shape a fixed seam offset cannot capture; the probe detects it once per template and
 +adds the last user turn as a candidate range.
 +
-+## The hint channel
++## cache_control hints
 +
-+`hints-test.py` drives markers end to end against a running server with `--snapshot-path`,
-+`--ctx-checkpoints 3` and two slots: a `ckpt` far before the prompt end must produce its
-+checkpoint despite the mid-prompt rule; one behind the prefill must be rolled back to within
-+budget; markers carried along in history must be **historic** — kept if present, never rolled
-+back to, evicted before the current declaration; `ckpt at=agent` must not become a file;
-+`snap at=user-1` must land where it says; a `ckpt` in a system message that arrives
-+mid-conversation counts as a live hint (the leading system block alone is off limits); and a hint
-+behind the prefill on a slot that came from a snapshot finds its way back **on disk** (case G —
-+needs `--slot-save-path` for the slot erase; the SSD variant itself only shows on a model that
-+needs checkpoints, since partial removal truncates exactly and cheaper).
++`hints-test.py` drives `cache_control` breakpoints on `/v1/messages` end to end against a running
++server with `--snapshot-path`, `--slot-save-path`, `--ctx-checkpoints 3`, two slots and `-b 512`:
++a breakpoint far before the prompt end must produce its checkpoint despite the mid-prompt rule;
++one behind the prefill must be rolled back to within budget; breakpoints carried along in history
++must be **historic** — kept if present, never rolled back to, not counted; a `1h` breakpoint must
++write its file where it says, or become a checkpoint when it is too short for one; `usage` must
++report what was created and what was read; a breakpoint behind the prefill on a slot that came from
++a snapshot finds its way back **on disk** (case G — the SSD variant only shows on a model that needs
++checkpoints, since partial removal truncates exactly and cheaper); and a request that writes the
++server's own `snap_hints` field gets no hint (case H).
 +
 +```bash
 +BASE=http://127.0.0.1:8099 python3 hints-test.py <telemetry.jsonl>
@@ -7478,45 +6987,75 @@
 +```
 --- a/tools/server/tests-snap/hints-test.py
 +++ b/tools/server/tests-snap/hints-test.py
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,164 @@
 +#!/usr/bin/env python3
 +"""
-+The hint channel, end to end: does a marker produce the checkpoint or file it names, where it
-+names it - and nothing else?
++cache_control hints, end to end: does a breakpoint on /v1/messages produce the checkpoint or file
++it names, where it names it - and nothing else?
 +
 +    BASE=http://127.0.0.1:8099 python3 hints-test.py <telemetry.jsonl>
 +
-+Run against a server started with --snapshot-path, --ctx-checkpoints 3 and --kv-unified
-+(cap 3 on purpose: historic hints have to lose against the cap without fighting back).
-+The LLM is simulated as in suite.py; a real GGUF is needed only for tokenizer and template.
++Run against a server started with --snapshot-path, --slot-save-path, --ctx-checkpoints 3,
++--kv-unified, two slots and -b 512 (cap 3 on purpose: historic hints have to lose against the cap
++without fighting back). The LLM is simulated as in suite.py; a real GGUF is needed only for
++tokenizer and template.
 +
 +Cases:
-+  A  ckpt at=user-1, more than a batch before the prompt end -> the checkpoint exists there.
-+     (The mid-prompt gate used to win over the hint: "stop planned", hint counted, no checkpoint.)
-+  B  ckpt at=user-1 behind the prefill on a continuation -> rolled back within budget, created.
-+  C  a ckpt marker carried along in history every turn -> old positions are HISTORIC: never
-+     rolled back to, evicted before the current declaration, no re-prefill.
-+  D  ckpt at=agent with nothing generated -> no file written, hint counted; the end of the
-+     answer is what the eviction dump keeps.
-+  E  snap at=user-1 mid-prompt -> the file exists, at that length.
-+  F  a ckpt marker in a system message that arrives mid-conversation is a live hint.
-+  G  a hint behind the prefill on a slot that came from a snapshot -> the way back is found on
-+     disk. Needs --slot-save-path for the erase, and shows the SSD variant only on a model that
-+     needs checkpoints at all; where seq_rm reaches any position, truncation is exact and cheaper.
++  A  a 5m breakpoint far before the prompt end (the first of two blocks in the last message)
++     -> the checkpoint exists there, despite the mid-prompt rule.
++  B  the same request again, the breakpoint moved one block further -> its position lies behind
++     the prefill: rolled back within budget to the checkpoint the first breakpoint left, the new
++     one created.
++  C  a breakpoint carried along in history every turn -> old positions are HISTORIC: never
++     rolled back to, not counted, no re-prefill.
++  D  a 1h breakpoint mid-prompt -> the file exists, at that length.
++  E  a 1h breakpoint below --snapshot-min-tokens -> a checkpoint instead of a file.
++  F  usage: cache_creation_input_tokens on the request that writes, cache_read_input_tokens on
++     the one that reuses.
++  G  a breakpoint behind the prefill on a slot that came from a snapshot -> the way back is found
++     on disk. Shows the SSD variant only on a model that needs checkpoints at all; where seq_rm
++     reaches any position, truncation is exact and cheaper.
++  H  a client that writes the server's own fields (snap_hints) into a request gets no hint, on
++     /completion and on /v1/chat/completions.
 +"""
 +import json, os, sys, time, urllib.request
 +
 +BASE = os.environ.get("BASE", "http://127.0.0.1:8099")
 +TEL  = sys.argv[1]
-+SECRET = "T3ST-S3CR3T"
 +F = ("memory bandwidth kernel tensor matrix gradient throughput pipeline register quantisation " * 12)
-+SYS = {"role": "system", "content": "You are terse.\n<<llama-snap enable secret=" + SECRET + ">>"}
++SYS = "You are terse."
 +
 +def post(path, body):
 +    r = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
 +                               headers={"Content-Type": "application/json"})
-+    with urllib.request.urlopen(r, timeout=600) as f:
++    with urllib.request.urlopen(r, timeout=900) as f:
 +        return json.load(f)
++
++def last_row():
++    time.sleep(0.3)
++    rows = [json.loads(l) for l in open(TEL) if l.strip()]
++    return rows[-1]
++
++def text(t, ttl=None):
++    b = {"type": "text", "text": t}
++    if ttl == "5m":
++        b["cache_control"] = {"type": "ephemeral"}
++    elif ttl == "1h":
++        b["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
++    return b
++
++def ask(messages, system=SYS, mt=1):
++    body = {"model": "test", "max_tokens": mt, "temperature": 0, "messages": messages}
++    if system is not None:
++        body["system"] = system
++    resp = post("/v1/messages", body)
++    return last_row(), resp
++
++def user(*blocks):
++    return {"role": "user", "content": list(blocks)}
++
++def agent(t):
++    return {"role": "assistant", "content": [text(t)]}
 +
 +def erase_slots(n=2):
 +    for i in range(n):
@@ -7528,98 +7067,86 @@
 +    time.sleep(0.3)
 +    return True
 +
-+def infer(msgs, mt=1):
-+    post("/v1/chat/completions", {"messages": msgs, "max_tokens": mt, "temperature": 0})
-+    time.sleep(0.3)
-+    rows = [json.loads(l) for l in open(TEL) if l.strip()]
-+    return rows[-1]
-+
-+def snap_dir():
-+    return post("/props", {}) if False else None
-+
 +findings = []
 +def check(cond, msg):
 +    if not cond:
 +        findings.append(msg)
 +
 +# A
-+r = infer([SYS, {"role": "user", "content": "First question. " + F[:200]},
-+           {"role": "assistant", "content": "First answer."},
-+           {"role": "user", "content": "Second, very long question. " + F * 30 +
-+            "\n<<llama-snap ckpt secret=" + SECRET + " at=user-1>>"}])
++r, _ = ask([user(text("First question. " + F[:200])), agent("First answer."),
++            user(text("Second, very long question.", "5m"), text(F * 10))])
 +H = min(r["checkpoints"]) if r["checkpoints"] else -1
-+check(r.get("hints") == 1 and len(r["checkpoints"]) >= 2 and H < r["n_prompt"] - 2048,
++check(r.get("hints") == 1 and len(r["checkpoints"]) >= 2 and H < r["n_prompt"] - 1024,
 +      f"A: ckpt far before the end not created: hints {r.get('hints')} checkpoints {r['checkpoints']} of {r['n_prompt']}")
 +
 +# B
-+m = [SYS, {"role": "user", "content": "Alpha question. " + F[:300]}]
-+infer(m)
-+m += [{"role": "assistant", "content": "Alpha answer."},
-+      {"role": "user", "content": "Beta question. " + F[:100] + "\n<<llama-snap ckpt secret=" + SECRET + " at=user-1>>"}]
-+r = infer(m)
++alpha = lambda ttl0, ttl1: [user(text("Alpha question. " + F[:300], ttl0), text("More context. " + F[:400], ttl1),
++                                 text("Closing words. " + F[:200]))]
++r0, _ = ask(alpha("5m", None))
++r, _ = ask(alpha(None, "5m"))
 +check(r.get("hints") == 1 and r.get("hint_reprefill", 0) > 0 and r["restore_at"] < r["lcp"],
-+      f"B: hint behind the prefill not rolled back to: reprefill {r.get('hint_reprefill')} restore {r['restore_at']} lcp {r['lcp']}")
-+check(r["restore_at"] in r["checkpoints"], f"B: no checkpoint at the hinted position {r['restore_at']}: {r['checkpoints']}")
++      f"B: breakpoint behind the prefill not rolled back to: hints {r.get('hints')} reprefill {r.get('hint_reprefill')} restore {r['restore_at']} lcp {r['lcp']}")
++check(r["restore_at"] in r0["checkpoints"] and any(r["restore_at"] < c < r["lcp"] for c in r["checkpoints"]),
++      f"B: not rolled back to the first breakpoint's checkpoint, or no new one: restore {r['restore_at']}, before {r0['checkpoints']}, after {r['checkpoints']}")
 +
 +# C
-+m = [SYS]
-+last = None
++m = []
 +for i in range(4):
-+    m.append({"role": "user", "content": f"Gamma {i}. " + F[:150] + "\n<<llama-snap ckpt secret=" + SECRET + ">>"})
-+    r = infer(m)
++    m.append(user(text(f"Gamma {i}. " + F[:150], "5m")))
++    r, _ = ask(m)
 +    if i > 0:
-+        check(r.get("hints") == 1, f"C{i}: historic markers counted as hints: {r.get('hints')}")
++        check(r.get("hints") == 1, f"C{i}: historic breakpoints counted as hints: {r.get('hints')}")
 +        check(r.get("hint_reprefill", 0) == 0 and r["restore_at"] == r["lcp"],
-+              f"C{i}: a historic hint caused a roll-back: reprefill {r.get('hint_reprefill')} restore {r['restore_at']} lcp {r['lcp']}")
-+    m.append({"role": "assistant", "content": f"Gamma answer {i}."})
-+    last = r
++              f"C{i}: a historic breakpoint caused a roll-back: reprefill {r.get('hint_reprefill')} restore {r['restore_at']} lcp {r['lcp']}")
++    m.append(agent(f"Gamma answer {i}."))
 +
-+# D
-+r = infer([SYS, {"role": "user", "content": "Fourth question. " + F * 8 +
-+                 "\n<<llama-snap ckpt secret=" + SECRET + " at=agent>>"}], mt=8)
-+check(r.get("hints") == 1 and r.get("snap_saved", 0) == 0,
-+      f"D: ckpt at=agent: hints {r.get('hints')} snap_saved {r.get('snap_saved')} (a ckpt must not become a file)")
++# D: deep enough for a file (past --snapshot-min-tokens), followed by a long block
++r, _ = ask([user(text("Other first question. " + F * 5)), agent("First answer."),
++            user(text("Second, long question.", "1h"), text(F * 8))])
++check(r.get("hints") == 1 and 0 < r.get("snap_saved", 0) < r["n_prompt"] - 800,
++      f"D: 1h breakpoint not written where named: snap_saved {r.get('snap_saved')} of {r['n_prompt']}")
 +
-+# E
-+r = infer([SYS, {"role": "user", "content": "Other first question. " + F[:200]},
-+           {"role": "assistant", "content": "First answer."},
-+           {"role": "user", "content": "Second, long question. " + F * 8 +
-+            "\n<<llama-snap snap secret=" + SECRET + " at=user-1>>"}])
-+check(r.get("hints") == 1 and 0 < r.get("snap_saved", 0) < 200,
-+      f"E: snap at=user-1 not written where named: snap_saved {r.get('snap_saved')} of {r['n_prompt']}")
++# E: a short prefix cannot be a file
++r, _ = ask([user(text("Tiny question.", "1h"), text(F * 3))])
++check(r.get("hints") == 1 and r.get("snap_saved", 0) == 0 and len(r["checkpoints"]) >= 1,
++      f"E: short 1h breakpoint: hints {r.get('hints')} snap_saved {r.get('snap_saved')} checkpoints {r['checkpoints']}")
 +
-+# F: a ckpt marker in a SYSTEM message that arrives mid-conversation, after the last assistant -
-+#    that is a conversation position and a live one; only the leading system block is off limits.
-+#    (Needs a template that renders such a message; the model's own may refuse it with an error.)
-+try:
-+    r = infer([SYS, {"role": "user", "content": "Delta question. " + F[:300]},
-+               {"role": "assistant", "content": "Delta answer."},
-+               {"role": "system", "content": "Status: continue.\n<<llama-snap ckpt secret=" + SECRET + ">>"},
-+               {"role": "user", "content": "Epsilon question. " + F[:100]}])
-+    check(r.get("hints") == 1 and len(r["checkpoints"]) >= 2,
-+          f"F: ckpt in a mid-conversation system message not honoured: hints {r.get('hints')} checkpoints {r['checkpoints']}")
-+except Exception as e:
-+    print("  F skipped: the template refuses a mid-conversation system message:", str(e)[:80])
++# F: usage
++sys_blocks = [text("Usage test. " + F[:400], "5m")]
++conv = [user(text("Zeta question. " + F[:300], "5m"))]
++r, resp = ask(conv, system=sys_blocks, mt=4)
++u = resp.get("usage", {})
++check(u.get("cache_creation_input_tokens", 0) > 0,
++      f"F: first request created nothing: {u}")
++conv = conv + [agent("Zeta answer."), user(text("Eta question.", "5m"))]
++r, resp = ask(conv, system=sys_blocks, mt=4)
++u = resp.get("usage", {})
++check(u.get("cache_read_input_tokens", 0) > 0 and
++      u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0) == r["n_prompt"],
++      f"F: second request: {u}, prompt {r['n_prompt']}")
 +
-+# G: the hint has to look on disk, not only in RAM. Positions at the END OF THE CURRENT USER
-+#    MESSAGE are genuine prefixes of every later prompt - unlike "at=agent", which includes the
-+#    generated answer and therefore matches nothing later.
-+def conv(n, marker=""):
-+    m = [SYS]
-+    for i in range(n):
-+        m.append({"role": "user", "content": f"Frage {i}. " + F})
-+        m.append({"role": "assistant", "content": f"Antwort {i}. " + F[:200]})
-+    m.append({"role": "user", "content": f"Frage {n}. " + F + marker})
-+    return m
-+
-+for k in range(3):
-+    infer(conv(k, "\n<<llama-snap snap secret=" + SECRET + " at=user>>"), mt=4)
++# G: the way back on disk. A preamble file and one at the end of the message; then, on a fresh
++#    slot, a breakpoint between the two - behind the deeper file the slot restores. The
++#    preamble breakpoint is live too (no assistant turn yet) and already satisfied, so it counts.
++sys_long = [text("Long system. " + F * 5, "1h")]
++blocks = lambda ttl_a, ttl_b: [user(text("Frage. " + F[:300], ttl_a), text("Kontext. " + F * 2, ttl_b))]
++ask(blocks(None, "1h"), system=sys_long, mt=4)
 +if erase_slots():
-+    # fresh slot -> restores the deepest file; the hint points below it and the slot holds no
-+    # checkpoint at all, so the only way back is another file
-+    r = infer(conv(3, "\n<<llama-snap ckpt secret=" + SECRET + " at=user-2>>"), mt=4)
-+    check(r.get("hints") == 1 and (r.get("hint_reprefill") or 0) > 0,
-+          f"G: hint behind the prefill not honoured: hints {r.get('hints')} reprefill {r.get('hint_reprefill')} restore {r['restore_at']}")
++    r, _ = ask(blocks("5m", None), system=sys_long, mt=4)
++    check((r.get("hints") or 0) >= 1 and (r.get("hint_reprefill") or 0) > 0,
++          f"G: breakpoint behind the prefill not honoured: hints {r.get('hints')} reprefill {r.get('hint_reprefill')} restore {r['restore_at']}")
++
++# H: the server's own fields, written by the client
++forged = {"rejected": 0, "reject": "", "hints": [{"kind": "snap", "msg": 0, "live": True, "to_end": 3, "why": ""}]}
++post("/completion", {"prompt": "Forged. " + F * 6, "n_predict": 1, "snap_hints": forged, "n_asst": 3})
++r = last_row()
++check(not r.get("hints") and not r.get("snap_saved"),
++      f"H: /completion took a forged hint: hints {r.get('hints')} snap_saved {r.get('snap_saved')}")
++post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Forged chat. " + F * 6}],
++                              "max_tokens": 1, "temperature": 0, "snap_hints": forged})
++r = last_row()
++check(not r.get("hints") and not r.get("snap_saved"),
++      f"H: /v1/chat/completions took a forged hint: hints {r.get('hints')} snap_saved {r.get('snap_saved')}")
 +
 +for f in findings:
 +    print("  !", f)
@@ -7849,23 +7376,19 @@
 +[ "$total" -eq 0 ]
 --- a/tools/server/tests-snap/suite.py
 +++ b/tools/server/tests-snap/suite.py
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,438 @@
 +#!/usr/bin/env python3
 +"""
-+Test bed for the divergence probe and the in-band hint channel.
++Test bed for the divergence probe and cache_control hints.
 +
 +The LLM is simulated: assistant replies are made up by the driver rather than
 +generated. Every run is therefore deterministic and the history exactly
 +controlled - what is under test is the template and the tokenizer, not the model.
 +
-+Checked on two levels:
-+
-+  text   what the template renders, whether markers vanish without a trace, and
-+         whether a harness WITH the channel renders byte-identically to one
-+         without it.
-+  token  where two consecutive prompts actually part. That truth is computed
-+         independently of the server (/apply-template + /tokenize) and held
-+         against what the probe predicted.
++Checked at the token level: where two consecutive prompts actually part. That
++truth is computed independently of the server (/apply-template + /tokenize) and
++held against what the probe predicted, or where a cache_control breakpoint put a
++checkpoint.
 +"""
 +import json, os, sys, time, urllib.request
 +
@@ -7907,6 +7430,18 @@
 +    if tools:
 +        b["tools"] = tools
 +    return post("/v1/chat/completions", b)
++
++def infer_anthropic(msgs, mt=1):
++    """The same conversation over /v1/messages, with a cache_control breakpoint at the end of the
++    last message - the position the client declares it will resume from."""
++    system = "\n".join(m["content"] for m in msgs if m["role"] == "system")
++    conv = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
++            for m in msgs if m["role"] != "system"]
++    conv[-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
++    b = {"model": "test", "max_tokens": mt, "temperature": 0, "messages": conv}
++    if system:
++        b["system"] = system
++    return post("/v1/messages", b)
 +
 +def token_prefix(a, b):
 +    n = min(len(a), len(b)); i = 0
@@ -8053,31 +7588,11 @@
 +    m.append({"role": "user", "content": TURNS[k][0]})
 +    return m, None
 +
-+SECRET = "T3ST-S3CR3T"
-+ENABLE = f"<<llama-snap enable secret={SECRET}>>"
-+
 +def h_wrapped_hint(k):
-+    """like h_wrapped, but the harness declares where it will resume. The marker sits
-+    at the end of the user message - exactly where the next turn attaches, and
-+    exactly what no template render can work out."""
-+    parts = []
-+    for i in range(k):
-+        u, a, r = TURNS[i]
-+        parts.append(f"<turn><user>{u}</user><think>{r}</think><assistant>{a}</assistant></turn>")
-+    parts.append(f"<turn><user>{TURNS[k][0]}</user>")
-+    body = "\n".join(parts) + f"\n<<llama-snap ckpt secret={SECRET}>>"
-+    return [{"role": "system", "content": SYS + "\n" + ENABLE},
-+            {"role": "user", "content": body}], None
-+
-+def h_wrapped_plain(k):
-+    """the same harness WITHOUT the channel - for the byte comparison"""
-+    parts = []
-+    for i in range(k):
-+        u, a, r = TURNS[i]
-+        parts.append(f"<turn><user>{u}</user><think>{r}</think><assistant>{a}</assistant></turn>")
-+    parts.append(f"<turn><user>{TURNS[k][0]}</user>")
-+    return [{"role": "system", "content": SYS},
-+            {"role": "user", "content": "\n".join(parts)}], None
++    """like h_wrapped, but the client declares where it will resume: a cache_control breakpoint
++    at the end of its message - exactly where the next turn attaches, and exactly what no
++    template render can work out. Sent over /v1/messages (HINTED)."""
++    return h_wrapped(k)
 +
 +# A REAL tool loop: every iteration is its own request. The shapes above only carry a tool call in
 +# their history; nothing there ever asks the server to continue after a tool result. That is the
@@ -8136,9 +7651,12 @@
 +N_TURNS = {"toolloop": TOOL_LOOP_ITER + 2}
 +
 +# Harnesses whose next prompt no template render can derive: they rewrite their own
-+# history. What is asked of the probe here is not accuracy but giving up - and the
-+# hint channel is the remedy.
++# history. What is asked of the probe here is not accuracy but giving up - and a
++# cache_control breakpoint is the remedy.
 +UNPREDICTABLE = {"wrapped", "rewrite"}
++
++# Harnesses that declare their resume point with a cache_control breakpoint.
++HINTED = {"wrapped-hint"}
 +
 +# ---------------------------------------------------------------------------
 +# Der Durchlauf
@@ -8154,24 +7672,6 @@
 +            if line:
 +                rows.append(json.loads(line))
 +    return rows[since:]
-+
-+def check_byte_identity(a_builder, b_builder, n_turns=4):
-+    """Text level: a harness WITH the channel must render byte-identically to one without."""
-+    out = []
-+    for k in range(n_turns):
-+        ma, ta = a_builder(k)
-+        mb, tb = b_builder(k)
-+        ra, rb = render(ma, ta), render(mb, tb)
-+        if ra != rb:
-+            i = 0
-+            while i < min(len(ra), len(rb)) and ra[i] == rb[i]:
-+                i += 1
-+            out.append(f"T{k}: render differs from char {i}: "
-+                       f"{ra[max(0,i-40):i+40]!r} vs {rb[max(0,i-40):i+40]!r}")
-+        elif tokens(ra) != tokens(rb):
-+            out.append(f"T{k}: same text but different tokens")
-+    return out
-+
 +
 +def run_case(name, builder, telpath, n_turns=4):
 +    """Returns a list of findings (empty = everything in order)."""
@@ -8195,15 +7695,16 @@
 +    before = len(read_telemetry(telpath, 0))
 +    for k in range(n_turns):
 +        msgs, tools = builder(k)
-+        infer(msgs, tools)
++        if name in HINTED:
++            infer_anthropic(msgs)
++        else:
++            infer(msgs, tools)
 +    time.sleep(0.4)
 +    rows = read_telemetry(telpath, before)
 +
 +    if len(rows) < n_turns:
 +        findings.append(f"only {len(rows)} of {n_turns} telemetry rows")
 +        return findings, truth, rows, toks
-+
-+    HINTED = {"wrapped-hint"}
 +
 +    needs_ckpt = False   # set as soon as the model is seen to create any
 +    for k in range(n_turns - 1):
@@ -8247,12 +7748,13 @@
 +        elif name in HINTED:
 +            # The hint must have hit the spot, not the probe - but only on a model that needs
 +            # checkpoints at all. A plain attention model supports partial seq_rm, so the slot
-+            # rolls back to any position without one and the list stays empty by design. Demanding
-+            # a checkpoint there reports a failure where the mechanism worked perfectly, which is
-+            # what this check did on every template until 2026-09-15.
++            # rolls back to any position without one and the list stays empty by design.
++            # A hint names its position in characters and backs off one token on purpose (the
++            # [SEAM] rule in resolve_tokens): the token spanning the end of the declared text
++            # depends on what follows it. So the checkpoint sits at the divergence or one before.
 +            if needs_ckpt is False:
 +                pass
-+            elif d not in ckpts:
++            elif d not in ckpts and d - 1 not in ckpts:
 +                findings.append(f"T{k}: divergence {d} is in no checkpoint {ckpts}")
 +        elif d < n_now and d not in cons and not any(lo <= d <= hi for lo, hi in zip(cons, r.get("probe_hi") or cons)):
 +            findings.append(f"T{k}: real divergence at {d} (of {n_now}) is not among the "
@@ -8279,10 +7781,6 @@
 +            findings.append(f"T{n_turns-1}: still guessing ({last.get('probe')}) after "
 +                            f"{last.get('probe_miss')} miss(es)")
 +        # and the cost is reported, not held against it
-+
-+    # text level: the channel must not change the render
-+    if name == "wrapped-hint":
-+        findings += check_byte_identity(h_wrapped_hint, h_wrapped_plain, n_turns)
 +
 +    return findings, truth, rows, toks
 +

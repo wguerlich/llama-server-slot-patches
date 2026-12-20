@@ -9,9 +9,9 @@ flags behaves exactly like upstream.
 
 **Nothing changes on the client side.** No API additions, no configuration in your harness.
 Existing clients keep sending the same requests; the server works out on its own which
-prefixes are worth keeping and where a conversation will resume. A harness that *wants* to
-say more can — see the hint channel below — and an Anthropic client already does: its
-`cache_control` breakpoints are honoured. Nothing requires either.
+prefixes are worth keeping and where a conversation will resume. A client that *wants* to
+say more can: on `/v1/messages` its `cache_control` breakpoints are honoured. Nothing requires
+it.
 
 ## 🧩 Features
 
@@ -39,32 +39,24 @@ request including the extra batch edge the checkpoint costs. **0 tokens recomput
 harness shapes in the test bed — the two exceptions rewrite their own history and are
 unpredictable from a template by construction; that is what the next section is for.
 
-**📣 An in-band channel for harnesses that know better.** A recursive harness that wraps
-its whole history in one message, or rewrites it between turns, produces a next prompt no
-template render can predict. Such a harness can say where it will resume, in-band, with no
-API change:
+**📣 Anthropic `cache_control` for harnesses that know better.** A harness that wraps its whole
+history in one message, or rewrites it between turns, produces a next prompt no template render
+can predict. On `/v1/messages` it says where it will resume with the field it already sends: a
+`cache_control` breakpoint at the end of a block, which the server takes as a **hint**. Without
+a `ttl` or with `5m` it pins a checkpoint in the slot; with `1h` it writes a snapshot file, or
+a checkpoint when the position is below `--snapshot-min-tokens` or there is no
+`--snapshot-path`. A breakpoint on the system prompt or the tools lands where two conversations
+behind the same preamble part. It is a field of the API, not text: nothing a user types can
+produce one, and the model sees the prompt exactly as it was sent. `usage` reports
+`cache_read_input_tokens` and `cache_creation_input_tokens`, in `message_start` too when
+streaming.
 
-```
-<<llama-snap enable secret=S>>            in the system prompt: unlocks the channel
-<<llama-snap ckpt secret=S>>              pin a checkpoint here
-<<llama-snap snap secret=S at=user-1>>    persist this position to disk
-```
-
-Markers are stripped before the template ever sees them, so **the model never receives one
-and a harness with the channel renders byte-identically to one without**. Measured on the
-harness this exists for — the whole history wrapped into one message: **168 tokens
-recomputed over three follow-up turns without it, 0 with a single `ckpt` marker.**
-
-**🔖 Anthropic `cache_control`, honoured.** On `/v1/messages` a `cache_control` breakpoint is
-a hint the client already sends — no activation, no secret, nothing stripped. Without a `ttl`
-or with `5m` it pins a checkpoint in the slot; with `1h` it writes a snapshot file, or a
-checkpoint when the position is below `--snapshot-min-tokens` or there is no `--snapshot-path`.
-A breakpoint on the system prompt or the tools lands where two conversations behind the same
-preamble part. `usage` reports `cache_read_input_tokens` and `cache_creation_input_tokens`,
-in `message_start` too when streaming. On a CPU-only box with Qwen4 35B-A3B, a 1h breakpoint
-behind a 900-token system prompt lets a new conversation, in either slot, **load that state in
-32–42 ms** where prefilling it at the box's 50 tokens/s takes about 18 s. The mapping is in
-the [RUNBOOK](RUNBOOK.md#anthropic-cache_control).
+Measured on Qwen4 35B-A3B, CPU only: the whole history wrapped into one message recomputes
+**143 tokens over three follow-up turns without a breakpoint, 3 with one** — one token per turn,
+the deliberate back-off of a hint. A 1h breakpoint behind a 900-token system prompt lets a new
+conversation, in either slot, **load that state in 32–42 ms** where prefilling it at the box's
+50 tokens/s takes about 18 s. The mapping is in the
+[RUNBOOK](RUNBOOK.md#cache_control-hints).
 
 **⚡ Decode priority under load.** A long prefill does not starve everything else. While
 any slot is generating — or a smaller prefill is waiting — prefills above a threshold
@@ -298,24 +290,22 @@ about image chunks. A **hint** is treated as an upper bound and backs off one to
 same reason the drop candidate stands one token before its tag: the token spanning a seam
 depends on what follows it.
 
-**Where a marker stands decides what it is worth.** A marker in a message after the last
-assistant turn is the harness's current statement about where it resumes: it gets its
+**Where a breakpoint stands decides what it is worth.** One in a message after the last
+assistant turn is the client's current statement about where it resumes: it gets its
 checkpoint or file, rolling back within `--snap-hint-max-reprefill` if the prefill has passed
 the position, and it wins over the mid-prompt rule that otherwise places checkpoints only at
-user-message starts and near the prompt end. A marker **carried along in history** is exactly
-that — history. It keeps a checkpoint that still exists alive, softly, so a fork back to that
-turn stays cheap, and it is the first thing the cap takes after ordinary anchors; it never
-buys a position back. Treating it as live would be expensive: measured with four turns of
-history-carried markers under a cap of 3, every old position is re-pinned, the cap evicts them
-as PINNED, and the next turn rolls back 82 tokens to re-create a checkpoint nobody is going to
-resume at. `ckpt at=agent` with nothing generated yet is a statement about the end
-of this answer: the live state already sits there, so nothing is written — but the eviction
-dump keeps that state, whatever the probe computed. (`snap at=agent` writes the file when
-generation ends.)
+user-message starts and near the prompt end. A breakpoint **carried along in history** is
+exactly that — history. It keeps a checkpoint that still exists alive, softly, so a fork back
+to that turn stays cheap, and it is the first thing the cap takes after ordinary anchors; it
+never buys a position back. Treating it as live would be expensive: measured with four turns of
+history-carried hints under a cap of 3, every old position is re-pinned, the cap evicts them as
+PINNED, and the next turn rolls back 82 tokens to re-create a checkpoint nobody is going to
+resume at.
 
 **A hint behind the prefill is fetched back, from RAM or from disk.** When the position a hint
-names lies before where the prefill would start — the slot matched further than the hint, or a
-disk snapshot carried it past — the server goes back for it: to the newest context checkpoint at
+names lies before where the prefill would start — the slot matched further than the hint (a
+request repeated with its breakpoint moved), or a disk snapshot carried it past — the server
+goes back for it: to the newest context checkpoint at
 or below the position, or to the deepest **snapshot file** at or below it, whichever reaches
 further. Then it prefills forward, and the hint falls into the ordinary "the prefill will pass
 it" case. On a model whose memory supports partial removal there is no state to fetch at all —
@@ -335,10 +325,8 @@ tokens of extra depth. Ties go to the checkpoint, which needs no read.
 messages that arrive between turns, not only at the top. Whether that works at all is the
 *template's* decision: the Flash-Next template refuses one with a Jinja exception (HTTP 500),
 the original Qwen3 template and plain ChatML render it inline. Where it renders, the probe is
-unaffected — the message follows the seam, and the seam is what the probe measures — and the
-hint channel accepts a marker in such a message as a live position. Only the leading system
-block is off limits for hints, because a position in it is not a conversation position.
-System content carried *inside* user messages (`<system-reminder>` blocks) is user text to
+unaffected — the message follows the seam, and the seam is what the probe measures. System
+content carried *inside* user messages (`<system-reminder>` blocks) is user text to
 everything here, and a change to one in an earlier message is a history rewrite the probe
 cannot predict: it is measured as a miss, and after two the probe stops placing for that slot.
 
@@ -353,7 +341,7 @@ Full setups in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 | Loading the same state from disk | **0.3 s** |
 | Same, after a service restart | **0.1 s** |
 | Follow-up turn of a conversation | **0 tokens recomputed** |
-| Follow-up turn, harness the template cannot predict | 168 tokens → **0** with one hint |
+| Follow-up turn, harness the template cannot predict (Qwen4, CPU) | 143 tokens → **3** with one `cache_control` breakpoint |
 | Probe cost | renders **once per template**; per request a string search and a token window, ≤ 50 ms at 15 875 tokens |
 | Test bed, 12 harness shapes × 4 templates, two slots | **48 combinations, 0 findings** (global-attention model) |
 
@@ -450,7 +438,7 @@ parallel.
 |---|---|---|
 | `01-kv-pool-placement` | 67 | yes |
 | `02-scheduler-decode-priority` | 146 | yes |
-| `03-slot-management` | 8981 | needs 02 |
+| `03-slot-management` | 8479 | needs 02 |
 
 **01 — fill the pool from the bottom.** `find_slot` resets the head to 0 as soon as the
 pool has holes, and the restore path fills from the front instead of insisting on a
@@ -464,11 +452,11 @@ is waiting, prefills with more than `--prefill-defer-above` tokens left contribu
 to the batch. A slot that upstream's KV preemption paused goes first: it was generating.
 
 **03 — slot management.** Checkpoint placement and the probe, the prefix index and disk
-snapshots, the RAM tier as the level between slots and disk (with write-back), the in-band hint
-channel and Anthropic `cache_control` as hints, cost-aware slot eviction with a class ordering
+snapshots, the RAM tier as the level between slots and disk (with write-back), Anthropic
+`cache_control` breakpoints as hints, cost-aware slot eviction with a class ordering
 and garbage collection, prefix sharing between slots, and full per-request telemetry. These are
 intertwined in the code — the probe decides where checkpoints go, the eviction dump writes the
-position the probe computed, the hint channel overrides both, and telemetry reads all of it —
+position the probe computed, a breakpoint overrides both, and telemetry reads all of it —
 and therefore ship as one patch. **Each part still has its own runtime switch**, no rebuild
 needed. Also carries the test bed under `tools/server/tests-snap/`, including the end-to-end
 vision and tier tests.
@@ -520,9 +508,9 @@ The test bed walks the space the design actually depends on: eleven harness shap
 preserved, stripped, only the most recent kept, wrapped in one message, tool loops with and
 without reasoning, a harness whose prompt end gets re-tokenized as it grows, one that
 summarises its own history, one that switches policy mid-conversation, one declaring its
-resume point through the hint channel, and a **real** tool loop of nine tool-result requests
-followed by a user turn — across chat templates that treat reasoning in history differently,
-including a Qwen3-style one that strips it once a user turn follows.
+resume point with a `cache_control` breakpoint, and a **real** tool loop of nine tool-result
+requests followed by a user turn — across chat templates that treat reasoning in history
+differently, including a Qwen3-style one that strips it once a user turn follows.
 `tools/server/tests-snap/` — the LLM is simulated there, so a run is deterministic and
 tests the template and the tokenizer rather than the model. The server runs with two slots,
 because with one a continuation the picker rejects lands in the same slot anyway and looks
@@ -534,11 +522,11 @@ real tool loop under the last-query template: nine appending iterations, a far-b
 computed on each and placeable on none, longer than the checkpoint cap — a request that
 continues after a tool result, not only a history that contains one.
 
-That is on a global-attention model. On a hybrid model the bed also checks that a hinted
-checkpoint sits exactly at the divergence, and it reports findings of one or two tokens each:
-the hint backs off one token on purpose, and Qwen4's template renders a turn whose reasoning
-was dropped as an empty `<think></think>`, so the opening tag stays shared one token past the
-probe's range. Details in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md#test-bed).
+That is on a global-attention model. On Qwen4 35B-A3B (hybrid) the bundled templates are clean
+too; the model's own template reports three findings, each a divergence one token past the
+probe's range: it renders a turn whose reasoning was dropped as an empty `<think></think>`, so
+the opening tag stays shared one token longer than the probe predicts. Details in
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md#test-bed).
 
 ## ⚠️ Before you turn any of this on
 

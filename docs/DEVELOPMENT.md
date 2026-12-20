@@ -26,7 +26,7 @@ tools/server/server-task.cpp   the RAM tier's write-back hook
 tools/server/server-queue.cpp
 ```
 
-plus two additions: `tools/server/server-analyzer.h` (the hint channel) and
+plus two additions: `tools/server/server-analyzer.h` (`cache_control` breakpoints as hints) and
 `tools/server/tests-snap/` (the test bed).
 
 ## Applying and checking
@@ -40,20 +40,21 @@ scripts/verify.sh /path/to/llama.cpp
 `apply.sh` replays the whole series against a copy of the tree first and only touches the
 real tree if every requested patch applies there. **A half-patched tree cannot happen.**
 
-`verify.sh` greps for a marker of each part and prints a count:
+`verify.sh` greps for a trace of each part and prints a count:
 
 ```
   pool filled from bottom            present (3)
   decode priority                    present (7)
-  slot eviction and GC               present (33)
-  prefix sharing                     present (9)
-  prefix index                       present (13)
-  disk snapshots                     present (21)
-  divergence probe                   present (19)
-  hint channel                       present (4)
+  slot eviction and GC               present (40)
+  prefix sharing                     present (11)
+  prefix index                       present (12)
+  disk snapshots                     present (26)
+  divergence probe                   present (25)
+  hint analyzer                      present (4)
   request telemetry                  present (8)
   RAM tier -> disk tier              present (7)
-  RAM tier carries session           present (4)
+  RAM tier carries session           present (5)
+  cache_control hints                present (3)
   test bed                           present
 ```
 
@@ -140,7 +141,7 @@ the series does, and in each case the series now builds on upstream's piece inst
   not the process-wide one.
 
 New in the same round: Anthropic `cache_control` breakpoints on `/v1/messages` become hints (see
-the RUNBOOK, hint channel), and the response carries `cache_creation_input_tokens`.
+the RUNBOOK, `cache_control` hints), and the response carries `cache_creation_input_tokens`.
 
 Then regenerate the series against the new base. The simplest way is to carry the stages as a
 stack of commits on the old base — stage 1 = 01, stage 2 = 01+02, then the full tree — and
@@ -220,10 +221,8 @@ case into the next, which is exactly the kind of contamination that makes a suit
 the wrong reason.
 
 The bed computes the real divergence **independently of the server**, via `/apply-template`
-and `/tokenize`, and holds it against what the probe predicted. Two levels: the text level
-checks that markers vanish without a trace and that a harness with the hint channel renders
-byte-identically to one without; the token level checks where two consecutive prompts
-actually part.
+and `/tokenize`, and holds it against what the probe predicted, or where a `cache_control`
+breakpoint put a checkpoint.
 
 Adding a harness shape means one builder function in `suite.py` and a name in `HARNESSES`;
 the criteria apply to it automatically. Adding a template means a `.jinja` file in
@@ -272,11 +271,12 @@ vocabulary size, `llama_model_desc`. Both `snapshot_hash()` and `snapshot_lookup
 use the seeded basis; seeding one and not the other makes every written file invisible to
 the lookup, silently.
 
-**Only proven markers are stripped**: the activation in the system prompt, and a marker in a
-user message when the request is activated *and* the secret matches. Everything else stays in
-the text as it arrived. Stripping every marker would hand an attacker a text transformation
-that runs after any upstream inspection (see the RUNBOOK, hint channel). A `cache_control`
-breakpoint is not a marker: it is an API field, nothing is stripped, and it needs no secret.
+**Hints come from `cache_control` only.** The `/v1/messages` conversion records the breakpoints
+and hands them to `oaicompat_chat_params_parse()` as an argument, never through the request body.
+The analyzer's results go on to the slot as request fields (`snap_hints`, `divergence`,
+`n_asst`); the parser drops those names from the body before copying the rest, and
+`handle_completions_impl()` reads them only for a chat session, so a client cannot write them
+itself - not on `/v1/chat/completions`, not on `/completion`.
 
 **The echo policy is read from the *last* assistant message**, not the first — a harness
 may switch policy mid-conversation, and the `mixed` shape in the bed does.
