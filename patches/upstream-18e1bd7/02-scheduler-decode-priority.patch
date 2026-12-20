@@ -1,6 +1,6 @@
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3647,6 +3647,20 @@
+@@ -3749,6 +3749,20 @@
              params.endpoint_slots = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
@@ -23,7 +23,7 @@
          "path to save slot kv cache (default: disabled)",
 --- a/common/common.h
 +++ b/common/common.h
-@@ -734,6 +734,9 @@
+@@ -762,6 +762,9 @@
  
      float slot_prompt_similarity = 0.1f;
  
@@ -35,7 +35,7 @@
      bool is_tg_separate = false;
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1485,6 +1485,11 @@
+@@ -1616,6 +1616,11 @@
          SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                  params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
  
@@ -47,7 +47,7 @@
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
              slots.emplace_back();
-@@ -3993,11 +3998,70 @@
+@@ -4291,11 +4296,73 @@
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -105,6 +105,9 @@
 +            }
 +            std::stable_sort(order.begin(), order.end(), [](const server_slot * a, const server_slot * b) {
 +                auto remaining = [](const server_slot * s) -> size_t {
++                    if (s->task && s->state == SLOT_STATE_PREEMPTED) {
++                        return 0; // a paused decode recomputing its cells: it was generating, it goes first
++                    }
 +                    if (!s->task || (s->state != SLOT_STATE_PROCESSING_PROMPT && s->state != SLOT_STATE_STARTED)) {
 +                        return std::numeric_limits<size_t>::max(); // not pending a prompt: keep at the back
 +                    }
@@ -119,7 +122,7 @@
                  if (!add_ok || batch.size() >= n_batch) {
                      return; // batch is full, skip remaining slots
                  }
-@@ -4011,6 +4075,21 @@
+@@ -4309,6 +4376,21 @@
                      return;
                  }
  
@@ -138,6 +141,6 @@
 +                    }
 +                }
 +
-                 // check if this is a child slot
+                 // check if this is a child slot, or a slot that waits for a donor
                  if (slot.state == SLOT_STATE_WAIT_OTHER) {
-                     SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+                     if (slot.id_slot_donor == -1) {

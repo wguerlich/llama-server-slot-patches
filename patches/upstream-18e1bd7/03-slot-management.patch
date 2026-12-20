@@ -1,6 +1,6 @@
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1681,6 +1681,18 @@
+@@ -1703,6 +1703,18 @@
              params.n_ctx_checkpoints = value;
          }
      ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -19,7 +19,7 @@
      add_opt(common_arg(
          {"-cms", "--checkpoint-min-step"}, "N",
          string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),
-@@ -3647,20 +3659,6 @@
+@@ -3749,20 +3761,6 @@
              params.endpoint_slots = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
@@ -40,7 +40,7 @@
      add_opt(common_arg(
          {"--slot-save-path"}, "PATH",
          "path to save slot kv cache (default: disabled)",
-@@ -3857,6 +3855,211 @@
+@@ -3970,6 +3968,211 @@
              params.prefill_assistant = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
@@ -250,8 +250,8 @@
 +        }
 +    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_MAX_ACTIVE"));
      add_opt(common_arg(
-         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
-         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
+         {"--chat-input-special"},
+         {"--no-chat-input-special"},
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -191,6 +191,31 @@
@@ -288,9 +288,9 @@
              if (it->role == COMMON_CHAT_ROLE_USER) {
 --- a/common/common.h
 +++ b/common/common.h
-@@ -659,6 +659,12 @@
-     bool    cache_prompt        = true;  // whether to enable prompt caching
+@@ -681,6 +681,12 @@
      bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+     bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
 +    // [CKPT_BUDGET] ceiling for context checkpoints across ALL slots, in MiB. 0 = off.
 +    // Measured directly - the sum of the actual serialised sizes, not a guess and not read off
@@ -301,7 +301,7 @@
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
-@@ -734,8 +740,45 @@
+@@ -762,8 +768,45 @@
  
      float slot_prompt_similarity = 0.1f;
  
@@ -348,9 +348,55 @@
  
      // batched-bench params
      bool is_pp_shared   = false;
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -1712,6 +1712,43 @@
+             t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
+         }
+     });
++
++    t.test("cache_breakpoints", [&](testing & t) {
++        const json ckpt = {{"type", "ephemeral"}};
++        const json body = {
++            {"system", json::array({{{"type", "text"}, {"text", "Env"}, {"cache_control", cache_control}}})},
++            {"tools", json::array({{{"name", "f"}, {"input_schema", json::object()}, {"cache_control", ckpt}}})},
++            {"messages", json::array({
++                {{"role", "user"}, {"content", json::array({
++                    {{"type", "text"}, {"text", "Hello"}, {"cache_control", ckpt}}
++                })}},
++                {{"role", "assistant"}, {"content", json::array({
++                    {{"type", "text"}, {"text", "Calling"}},
++                    {{"type", "tool_use"}, {"id", "c1"}, {"name", "f"}, {"input", json::object()}, {"cache_control", ckpt}}
++                })}},
++                {{"role", "user"}, {"content", json::array({
++                    {{"type", "tool_result"}, {"tool_use_id", "c1"}, {"content", "result!"}, {"cache_control", cache_control}},
++                    {{"type", "text"}, {"text", "First"}},
++                    {{"type", "text"}, {"text", "Second"}, {"cache_control", ckpt}}
++                })}}
++            })}
++        };
++        json bps;
++        const json out = server_chat_convert_anthropic_to_oai(body, &bps);
++        t.assert_equal("body unchanged", server_chat_convert_anthropic_to_oai(body).dump(), out.dump());
++
++        // output: [system, user, assistant, user(First, Second), tool] - the tool message follows its user message
++        const json expected = json::array({
++            {{"where", "preamble"}, {"ttl", "1h"}},
++            {{"where", "message"}, {"ttl", "5m"}, {"msg", 1}, {"part", 0}, {"off", 5}},
++            {{"where", "unsupported"}, {"ttl", "5m"}, {"type", "tool_use"}},
++            {{"where", "message"}, {"ttl", "1h"}, {"msg", 4}, {"part", 0}, {"off", 7}},
++            {{"where", "message"}, {"ttl", "5m"}, {"msg", 3}, {"part", 1}, {"off", 6}},
++            {{"where", "preamble"}, {"ttl", "5m"}},
++        });
++        t.assert_equal("breakpoints", expected.dump(), bps.dump());
++        t.assert_equal("tool message position", std::string("tool"), out.at("messages").at(4).at("role").get<std::string>());
++    });
+ }
+ 
+ static void test_pcm_f32_to_s16(testing & t) {
 --- a/tools/server/server-analyzer.h
 +++ b/tools/server/server-analyzer.h
-@@ -0,0 +1,1415 @@
+@@ -0,0 +1,1520 @@
 +#pragma once
 +
 +// [ANALYZER] in-band snapshot hints.
@@ -451,6 +497,9 @@
 +    // tokens to re-create a checkpoint nobody was going to resume at.
 +    bool        live = true;
 +
++    // came from a structured API field (Anthropic cache_control), not from an in-band marker
++    bool        structured = false;
++
 +    std::string why_unresolved;   // telemetry only
 +};
 +
@@ -459,6 +508,7 @@
 +    std::string         secret;
 +    std::vector<hint>   hints;
 +    int32_t             n_markers  = 0;   // markers seen, valid or not
++    int32_t             n_structured = 0; // hints from structured API fields (cache_control)
 +    int32_t             n_rejected = 0;
 +    std::string         reject;           // reason of the FIRST rejection, for the journal
 +};
@@ -1060,6 +1110,105 @@
 +        if (kv.second.end > sp.end)               sp.end = kv.second.end;
 +    }
 +    return sp;
++}
++
++// ---------------------------------------------------------------------------------------------
++// structured hints: Anthropic cache_control
++// ---------------------------------------------------------------------------------------------
++//
++// A cache_control breakpoint on /v1/messages says what an in-band marker says - "the prefix up to
++// here is worth keeping" - but through a field of the API, not through text. So it needs no
++// activation and no secret: nothing a user types can produce one, and there is nothing to strip,
++// the model never saw it. The /v1/messages conversion records each breakpoint as a position in the
++// converted messages (server_chat_convert_anthropic_to_oai); here it becomes an inline hint and from
++// then on takes exactly the path a marker takes: resolve(), resolve_tokens(), the slot.
++//
++//   ttl "5m" (Anthropic's default) -> ckpt: a pinned context checkpoint, volatile, in the slot
++//   ttl "1h"                       -> snap: a snapshot file on disk (needs --snapshot-path)
++//
++// Breakpoints on the system prompt or the tools ("preamble") cannot be a position inside the leading
++// system block - that block is off limits for hints, it is the same every turn. They are placed where
++// it ends: at the start of the first conversation message's text, which is exactly where two
++// conversations behind the same system prompt and tools part.
++//
++// `messages` must be the array the conversion produced, before any other normalisation.
++static void add_structured(result & res, const json & bps, const json & messages) {
++    if (!bps.is_array() || bps.empty()) {
++        return;
++    }
++
++    int64_t last_assistant = -1;
++    size_t  first_non_sys  = 0;
++    for (size_t i = 0; i < messages.size(); ++i) {
++        const auto & m = messages[i];
++        const std::string role = m.contains("role") && m.at("role").is_string() ? m.at("role").get<std::string>() : std::string();
++        if (role == "assistant") {
++            last_assistant = (int64_t) i;
++        }
++        if (first_non_sys == i && (role == "system" || role == "developer")) {
++            first_non_sys = i + 1;
++        }
++    }
++
++    auto reject = [&](const std::string & why) {
++        res.n_rejected++;
++        if (res.reject.empty()) res.reject = why;
++    };
++
++    size_t preamble = SIZE_MAX;   // index into res.hints, not a pointer: push_back moves them
++    for (const auto & bp : bps) {
++        const std::string where = bp.value("where", std::string());
++        const std::string ttl   = bp.value("ttl",   std::string("5m"));
++
++        hint h;
++        h.kind       = ttl == "1h" ? HINT_SNAP : HINT_CKPT;
++        h.anchor     = ANCHOR_INLINE;
++        h.structured = true;
++
++        if (where == "message") {
++            h.msg_idx  = bp.value("msg",  (size_t) 0);
++            h.part_idx = bp.value("part", (size_t) 0);
++            h.char_off = bp.value("off",  (size_t) 0);
++            if (h.msg_idx >= messages.size()) {
++                reject("cache_control: message index out of range");
++                continue;
++            }
++            if (h.msg_idx < first_non_sys) {
++                reject("cache_control: position inside the leading system block");
++                continue;
++            }
++        } else if (where == "preamble") {
++            // one position serves every preamble breakpoint (tools, system blocks): the longest ttl wins
++            if (preamble != SIZE_MAX) {
++                if (h.kind == HINT_SNAP) {
++                    res.hints[preamble].kind = HINT_SNAP;
++                }
++                continue;
++            }
++            if (first_non_sys >= messages.size()) {
++                reject("cache_control: no conversation message after the system prompt");
++                continue;
++            }
++            const auto parts = message_text_parts(messages[first_non_sys]);
++            if (parts.empty()) {
++                reject("cache_control: the first conversation message has no text to anchor on");
++                continue;
++            }
++            h.msg_idx  = first_non_sys;
++            h.part_idx = parts.front().idx;
++            h.char_off = 0;
++        } else {
++            reject("cache_control on a " + bp.value("type", std::string("?")) + " block: no text position to place it at");
++            continue;
++        }
++
++        h.live = (int64_t) h.msg_idx > last_assistant;
++        res.hints.push_back(h);
++        res.n_structured++;
++        if (where == "preamble") {
++            preamble = res.hints.size() - 1;
++        }
++    }
 +}
 +
 +// Resolve every hint to a character offset in `render`. `messages` must be the STRIPPED array that
@@ -1752,6 +1901,7 @@
 +            {"off",     h.off},
 +            {"pending", h.pending_generation},
 +            {"live",    h.live},
++            {"src",     h.structured ? "cache_control" : "marker"},
 +            {"to_end",  h.tokens_to_end},
 +            {"why",     h.why_unresolved},
 +        });
@@ -1759,6 +1909,7 @@
 +    return json{
 +        {"activated", res.activated},
 +        {"markers",   res.n_markers},
++        {"structured", res.n_structured},
 +        {"rejected",  res.n_rejected},
 +        {"reject",    res.reject},
 +        {"hints",     hs},
@@ -1766,30 +1917,181 @@
 +}
 +
 +} // namespace server_analyzer
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -388,9 +388,27 @@
+     }
+ }
+ 
+-json server_chat_convert_anthropic_to_oai(const json & body) {
++json server_chat_convert_anthropic_to_oai(const json & body, json * cache_breakpoints) {
+     json oai_body;
+ 
++    // [ANALYZER] cache_control breakpoints. A block marked with it ends a prefix the client wants
++    // cached; here that becomes a position in the converted messages, which the hint channel turns
++    // into a checkpoint (ttl 5m, the default) or a snapshot on disk (ttl 1h).
++    json bps = json::array();
++    auto bp_ttl = [](const json & block) -> std::string {
++        if (!block.is_object() || !block.contains("cache_control") || !block.at("cache_control").is_object()) {
++            return std::string();
++        }
++        const json & cc = block.at("cache_control");
++        if (json_value(cc, "type", std::string()) != "ephemeral") {
++            return std::string();
++        }
++        return json_value(cc, "ttl", std::string("5m"));
++    };
++    auto add_preamble_bp = [&](const std::string & ttl) {
++        bps.push_back({{"where", "preamble"}, {"ttl", ttl}});
++    };
++
+     // Convert system prompt
+     json oai_messages = json::array();
+     auto system_param = json_value(body, "system", json());
+@@ -402,6 +420,9 @@
+             normalize_anthropic_billing_header(system_content);
+         } else if (system_param.is_array()) {
+             for (const auto & block : system_param) {
++                if (const auto ttl = bp_ttl(block); !ttl.empty()) {
++                    add_preamble_bp(ttl);
++                }
+                 if (json_value(block, "type", std::string()) == "text") {
+                     auto system_text = json_value(block, "text", std::string());
+                     normalize_anthropic_billing_header(system_text);
+@@ -451,8 +472,25 @@
+             std::string reasoning_content;
+             bool has_tool_calls = false;
+ 
++            // breakpoints of this message: on a text block (index into converted_content), or on a
++            // tool_result (index into tool_results); resolved once the output layout is known
++            struct pending_bp { bool tool; size_t idx; std::string ttl; };
++            std::vector<pending_bp> msg_bps;
++
+             for (const auto & block : content) {
+                 std::string type = json_value(block, "type", std::string());
++                const std::string ttl = bp_ttl(block);
++
++                if (!ttl.empty()) {
++                    if (type == "text") {
++                        msg_bps.push_back({false, converted_content.size(), ttl});
++                    } else if (type == "tool_result") {
++                        msg_bps.push_back({true, tool_results.size(), ttl});
++                    } else {
++                        // image, tool_use, thinking: no text position of their own in the render
++                        bps.push_back({{"where", "unsupported"}, {"ttl", ttl}, {"type", type}});
++                    }
++                }
+ 
+                 if (type == "text") {
+                     converted_content.push_back({{"type", "text"}, {"text", json_value(block, "text", std::string())}});
+@@ -571,7 +609,38 @@
+                 }
+             }
+ 
+-            if (!converted_content.empty() || has_tool_calls || !reasoning_content.empty()) {
++            // output layout: [new_msg]? then the tool messages, in order
++            const bool has_main_msg = !converted_content.empty() || has_tool_calls || !reasoning_content.empty();
++            const bool collapsed    = converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text";
++            for (const auto & pb : msg_bps) {
++                if (!pb.tool) {
++                    const std::string text = converted_content[pb.idx].at("text").get<std::string>();
++                    bps.push_back({{"where", "message"}, {"ttl", pb.ttl}, {"msg", oai_messages.size()},
++                                   {"part", collapsed ? 0 : pb.idx}, {"off", text.size()}});
++                    continue;
++                }
++                const json & tm = tool_results[pb.idx];
++                const size_t msg_out = oai_messages.size() + (has_main_msg ? 1 : 0) + pb.idx;
++                const json & tc = tm.at("content");
++                if (tc.is_string()) {
++                    bps.push_back({{"where", "message"}, {"ttl", pb.ttl}, {"msg", msg_out}, {"part", 0}, {"off", tc.get<std::string>().size()}});
++                    continue;
++                }
++                // array content (images, tool references): the end of its last text part
++                bool placed = false;
++                for (size_t k = tc.size(); k-- > 0 && !placed; ) {
++                    if (json_value(tc[k], "type", std::string()) == "text") {
++                        bps.push_back({{"where", "message"}, {"ttl", pb.ttl}, {"msg", msg_out}, {"part", k},
++                                       {"off", json_value(tc[k], "text", std::string()).size()}});
++                        placed = true;
++                    }
++                }
++                if (!placed) {
++                    bps.push_back({{"where", "unsupported"}, {"ttl", pb.ttl}, {"type", "tool_result"}});
++                }
++            }
++
++            if (has_main_msg) {
+                 json new_msg = {{"role", role}};
+                 if (converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text") {
+                     new_msg["content"] = converted_content[0].at("text");
+@@ -603,6 +672,9 @@
+         if (tools.is_array()) {
+             json oai_tools = json::array();
+             for (const auto & tool : tools) {
++                if (const auto ttl = bp_ttl(tool); !ttl.empty()) {
++                    add_preamble_bp(ttl);
++                }
+                 oai_tools.push_back({
+                     {"type", "function"},
+                     {"function", {
+@@ -691,6 +763,10 @@
+         }
+     }
+ 
++    if (cache_breakpoints) {
++        *cache_breakpoints = std::move(bps);
++    }
++
+     return oai_body;
+ }
+ 
+--- a/tools/server/server-chat.h
++++ b/tools/server/server-chat.h
+@@ -15,7 +15,11 @@
+ json server_chat_convert_responses_tools(const json & tools);
+ 
+ // Convert Anthropic Messages API format to OpenAI Chat Completions API format
+-json server_chat_convert_anthropic_to_oai(const json & body);
++// cache_breakpoints (optional): every Anthropic `cache_control` breakpoint, mapped onto the converted
++// messages as {"msg", "part", "off", "ttl", "where"} - the position right after the marked block, in
++// characters of that part's text. "where" is "message" or "preamble" (system / tools: the breakpoint
++// stands before the first conversation message). The converted body itself is unchanged by them.
++json server_chat_convert_anthropic_to_oai(const json & body, json * cache_breakpoints = nullptr);
+ 
+ // convert OpenAI transcriptions API format to OpenAI Chat Completions API format
+ json convert_transcriptions_to_chatcmpl(
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -8,6 +8,7 @@
- #include "base64.hpp"
+@@ -10,6 +10,7 @@
+ #include "hash/hash.h"
  
  #include "server-common.h"
 +#include "server-analyzer.h"
  
  #include <cpp-httplib/httplib.h>
  
-@@ -1479,6 +1480,11 @@
-     if (!messages.is_array()) {
-         throw std::invalid_argument("Expected 'messages' to be an array");
+@@ -1615,6 +1616,19 @@
      }
+     // new marker for each request, so the user cannot type it in the message text
+     const std::string media_marker = get_media_marker(false);
 +
 +    // [ANALYZER] in-band snapshot hints. Before ANY normalisation and long before the template, so
 +    // that a marker is gone from every later view of the request - including the one the model gets.
 +    // See server-analyzer.h for the grammar and why the secret lives in the system prompt.
 +    server_analyzer::result snap_hints = server_analyzer::scan_and_strip(messages);
++
++    // [ANALYZER] structured hints: Anthropic cache_control breakpoints, recorded by the /v1/messages
++    // conversion against these very messages. No activation needed - see add_structured().
++    if (body.contains("__cache_breakpoints")) {
++        const json bps = body.at("__cache_breakpoints");
++        body.erase("__cache_breakpoints");
++        server_analyzer::add_structured(snap_hints, bps, messages);
++    }
      for (auto & msg : messages) {
          std::string role = json_value(msg, "role", std::string());
          if (role != "assistant" && !msg.contains("content")) {
-@@ -1581,7 +1587,87 @@
-     session_params.echo = json_value(body, "echo", false);
+@@ -1732,7 +1746,88 @@
+     session_params.media_marker = media_marker;
      out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
  
 -    llama_params["prompt"] = out_session.prompt().str();
@@ -1814,7 +2116,8 @@
 +    // to be free. A few thousand characters is far more than any merge spans.
 +    const size_t probe_window_chars = 8192;
 +
-+    const bool can_hint = opt.vocab != nullptr && snap_hints.n_markers > 0;
++    const bool has_hints = snap_hints.n_markers > 0 || snap_hints.n_structured > 0;
++    const bool can_hint  = opt.vocab != nullptr && has_hints;
 +
 +    // [SLOT_EVICT] how many assistant turns this prompt already carries. This is the conversation
 +    // class, and it is a property of the PROMPT, visible at first sight: 0 = one-shot (system +
@@ -1850,7 +2153,7 @@
 +        marks.known = !marks.open.empty();
 +        const auto d = server_analyzer::probe(opt.tmpls.get(), inputs, opt.vocab,
 +                                              prompt_str, probe_window_chars, &marks,
-+                                              out_files.empty() ? std::string() : std::string(get_media_marker()));
++                                              out_files.empty() ? std::string() : media_marker);
 +        llama_params["divergence"] = server_analyzer::to_json(d);
 +        SRV_DBG("[probe] next user turn parts %lld tokens before the end, tool result %lld, echo = %s%s, %.2f ms\n",
 +                (long long) d.user, (long long) d.tool,
@@ -1859,11 +2162,11 @@
 +    }
 +
 +    // [ANALYZER] the render is the only place a message becomes a position, so resolve here.
-+    if (snap_hints.n_markers > 0) {
++    if (has_hints) {
 +        server_analyzer::resolve(snap_hints.hints, messages, prompt_str);
 +        if (can_hint) {
 +            server_analyzer::resolve_tokens(snap_hints.hints, opt.vocab, prompt_str,
-+                                            out_files.empty() ? std::string() : std::string(get_media_marker()),
++                                            out_files.empty() ? std::string() : media_marker,
 +                                            probe_window_chars);
 +        }
 +        llama_params["snap_hints"] = server_analyzer::to_json(snap_hints);
@@ -1879,7 +2182,7 @@
      {
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -206,6 +206,17 @@
+@@ -210,6 +210,17 @@
      server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd);
      server_tokens(const llama_tokens & tokens, bool has_mtmd);
  
@@ -1897,11 +2200,11 @@
      // for debugging
      std::string str() const;
  
-@@ -375,6 +386,11 @@
-     std::string media_path;
+@@ -397,6 +408,11 @@
      bool media_allow_private_urls = false;
      bool force_pure_content = false;
-+    // [PROBE] render the template twice more per request to compute where the next prompt diverges
+     std::string json_schema;
++    // [PROBE] compute where the next prompt diverges (template measured once per template, see server-analyzer.h)
 +    bool ctx_checkpoint_probe = false;
 +    // [ANALYZER/PROBE] positions are token positions, and the only exact way to get one is to
 +    // tokenise and compare token streams - so the vocabulary has to be in reach here.
@@ -1909,7 +2212,7 @@
  };
  
  // used by /completions endpoint
-@@ -424,6 +440,76 @@
+@@ -447,6 +463,76 @@
      uint64_t n_prompt_processed = 0;
      uint64_t n_gen              = 0;
  
@@ -2007,17 +2310,16 @@
  #include "server-chat.h"
  #include "server-common.h"
  #include "server-decision.h"
-@@ -13,6 +25,9 @@
+@@ -14,6 +26,8 @@
  #include "server-stream.h"
  
  #include "build-info.h"
 +
-+#include <dlfcn.h>
 +#include <sys/stat.h>
  #include "common.h"
  #include "fit.h"
  #include "llama.h"
-@@ -310,6 +325,116 @@
+@@ -331,6 +345,116 @@
      // used to determine the slot that has been used the longest
      int64_t t_last_used = -1;
  
@@ -2134,7 +2436,7 @@
      // generation props
      int32_t n_ctx   = 0;  // context size per slot
      int32_t n_keep  = 0;
-@@ -365,25 +490,198 @@
+@@ -406,21 +530,173 @@
              prompt_cache.states.pop_back();
              return false;
          }
@@ -2145,16 +2447,18 @@
 +        }
 +        cur->session = session_save();
  
+         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+ 
          return true;
      }
  
--    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
--        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
-+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens,
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new,
 +                     const std::function<bool(const server_prompt_cache_state &)> & accept = nullptr,
 +                     bool * found = nullptr) {
 +        server_prompt_cache_hit hit;
-+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, &hit, accept);
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &hit, accept);
 +        if (found) {
 +            *found = res && hit.found;
 +        }
@@ -2308,34 +2612,7 @@
      void prompt_clear() {
          SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
  
-         mem.seq_rm(id, -1, -1);
- 
-         prompt.clear();
-+
-+        // [SLOT_EVICT] the context is gone, so session continuity is broken
-+        snap_cover = 0;
-+        n_asst = 0;
-+        snap_prompt_last = 0;
-+        snap_stops.clear();
-+        ckpt_pinned.clear();
-+        ckpt_pinned_soft.clear();
-+        hint_gen_ckpt = false;
-+        ckpt_probe.clear();
-+        probe_at.clear();
-+        probe_done = false;
-+        probe_kind = -1;
-+        probe_miss = 0;
-+        probe_append = 0;
-+        probe_complete = false;
-+        div_offset = 0;
-+        div_unused = 0;
-+        snap_save_n = 0;
-+        snap_hint_at_gen = false;
-+        var_hits[0] = var_hits[1] = var_hits[2] = var_hits[3] = 0;
-     }
- 
-     std::vector<common_adapter_lora_info> lora;
-@@ -816,6 +1114,8 @@
+@@ -884,6 +1160,8 @@
              {"n_ctx",         n_ctx},
              {"speculative",   can_speculate()},
              {"is_processing", is_processing()},
@@ -2344,7 +2621,7 @@
          };
  
          const auto & ptask = task ? task : task_prev;
-@@ -867,6 +1167,98 @@
+@@ -955,6 +1233,98 @@
      }
  };
  
@@ -2443,7 +2720,7 @@
  // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
  // returns 0 on success
  static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
-@@ -1057,6 +1449,7 @@
+@@ -1148,6 +1518,7 @@
      }
  
      ~server_context_impl() {
@@ -2451,9 +2728,9 @@
          if (!sleeping) {
              // destroy() is already called when entering sleeping state
              // we don't call it again here to avoid double free
-@@ -1127,6 +1520,79 @@
-     // Necessary similarity of prompt for slot selection
-     float slot_prompt_similarity = 0.0f;
+@@ -1230,6 +1601,79 @@
+ 
+     server_slot_sched slot_sched;
  
 +    // [SLOT_EVICT] cost-aware eviction policy, opt-in via env (see slot_evict_params)
 +    slot_evict_params evict;
@@ -2531,7 +2808,7 @@
      std::string model_name; // name of the loaded model, to be used by API
      std::set<std::string> model_aliases; // additional names for the model
      std::set<std::string> model_tags;    // informational tags
-@@ -1159,6 +1625,14 @@
+@@ -1279,6 +1723,14 @@
                  // note: for sleeping == false, event is emitted by load_model()
              }
              SRV_INF("%s", "server is entering sleeping state\n");
@@ -2546,7 +2823,7 @@
              destroy();
          } else {
              SRV_INF("%s", "server is exiting sleeping state\n");
-@@ -1211,6 +1685,14 @@
+@@ -1331,6 +1783,14 @@
          const bool is_resume = sleeping;
  
          params_base = params;
@@ -2561,9 +2838,9 @@
          const auto output_limits = server_output_limits(params_base);
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
-@@ -1441,6 +1923,169 @@
+@@ -1572,6 +2032,169 @@
          // Necessary similarity of prompt for slot selection
-         slot_prompt_similarity = params_base.slot_prompt_similarity;
+         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
  
 +        // [SLOT_EVICT] cost-aware eviction; "lru" (the default) keeps upstream behaviour
 +        evict.enabled       = params_base.slot_evict_policy == "cost";
@@ -2731,7 +3008,7 @@
          const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
  
          {
-@@ -1485,11 +2130,6 @@
+@@ -1616,11 +2239,6 @@
          SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                  params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
  
@@ -2743,35 +3020,82 @@
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
              slots.emplace_back();
-@@ -1608,6 +2248,11 @@
-             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+@@ -1780,6 +2398,15 @@
+             params_base.cache_idle_slots = false;
+         }
+ 
++        // [SNAPSHOT] two disk tiers for the same job must not both run: they would write the same
++        // conversations twice, in two formats, under two budgets that do not see each other, and
++        // restore twice per request. --snapshot-path is the one that works without a RAM tier and
++        // carries checkpoints, session and the prefix index, so it wins.
++        if (!params_base.snapshot_path.empty() && !params_base.cache_disk_path.empty()) {
++            SRV_WRN("%s", "--cache-disk and --snapshot-path are both set: --snapshot-path is used, --cache-disk is ignored\n");
++            params_base.cache_disk_path.clear();
++        }
++
+         if (params_base.cache_ram_mib != 0) {
+             if (params_base.cache_ram_mib < 0) {
+                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
+@@ -1790,6 +2417,12 @@
  
              prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+ 
 +            // [SNAPSHOT] two tiers below the slots: what the RAM tier lets go of is written to disk
 +            prompt_cache->keep_evicted = !params_base.snapshot_path.empty();
 +            if (prompt_cache->keep_evicted) {
 +                SRV_INF("%s", "prompt cache: RAM tier with write-back to --snapshot-path (slots -> RAM -> disk)\n");
 +            }
-         } else {
-             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
-         }
-@@ -1745,7 +2390,9 @@
-                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
++
+             if (!params_base.cache_disk_path.empty()) {
+                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+ 
+@@ -1935,7 +2568,9 @@
                  /* media_path            */ params_base.media_path,
                  /* media_allow_private   */ params_base.media_allow_private_urls,
--                /* force_pure_content    */ params_base.force_pure_content_parser
-+                /* force_pure_content    */ params_base.force_pure_content_parser,
+                 /* force_pure_content    */ params_base.force_pure_content_parser,
+-                /* json_schema           */ params_base.sampling.json_schema
++                /* json_schema           */ params_base.sampling.json_schema,
 +                /* ctx_checkpoint_probe  */ params_base.ctx_checkpoint_probe,
 +                /* vocab                 */ vocab
              };
  
              {
-@@ -1803,49 +2450,2256 @@
-         return nullptr;
-     }
+@@ -1963,34 +2598,2651 @@
+             }
+         }
  
--    server_slot * get_available_slot(const server_task & task) {
--        server_slot * ret = nullptr;
+-        return true;
+-    }
++        return true;
++    }
++
++    server_slot * get_slot_by_id(int id_slot) {
++        // note: allow id_slot to be out of bounds (wrap around)
++        id_slot = id_slot % slots.size();
++
++        for (server_slot & slot : slots) {
++            if (slot.id == id_slot) {
++                return &slot;
++            }
++        }
++
++        return nullptr;
++    }
++
++    server_slot * get_slot_by_cmpl_id(const std::string & cmpl_id) {
++        if (cmpl_id.empty()) {
++            return nullptr;
++        }
++
++        for (server_slot & slot : slots) {
++            if (slot.is_processing() && slot.task && slot.task->params.oaicompat_cmpl_id == cmpl_id) {
++                return &slot;
++            }
++        }
++
++        return nullptr;
++    }
++
 +    // [SNAPSHOT] does the tail of this session's PREVIOUS prompt reappear inside the new one - that is,
 +    // anywhere but at its very end? then the question that prompt ended with is history now, which is
 +    // exactly what makes the new prompt a follow-up turn. independent of prompt length (a dropped
@@ -2793,8 +3117,7 @@
 +            return;
 +        }
 +        const auto & st = slot.stats;
- 
--        bool update_cache = false;
++
 +        // NO CAP by operator decision (2026-09-10: "keinerlei capping"). --telemetry-prompt-max-gb
 +        // defaults to 0 = unlimited; a positive value re-enables a stop. the directory size is still
 +        // tracked and logged every 8 GB, which informs without limiting - growth stays visible in the
@@ -2807,21 +3130,12 @@
 +            }
 +            return;
 +        }
- 
--        // if a specific slot is requested, use it (still goes through cache update logic below)
--        if (task.id_slot != -1) {
--            ret = get_slot_by_id(task.id_slot);
--            if (ret) {
--                // a busy slot is returned untouched, the caller defers the task
--                if (ret->is_processing()) {
--                    return ret;
--                }
++
 +        const int64_t wall_now = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
 +                std::chrono::system_clock::now().time_since_epoch()).count();
 +        const int64_t mono_now = ggml_time_us();
 +        const int64_t t0_wall  = st.t_start > 0 ? wall_now - (mono_now - st.t_start) : wall_now;
- 
--                SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
++
 +        const llama_tokens toks = slot.task->tokens.get_text_tokens();
 +        char stem[256];
 +        snprintf(stem, sizeof(stem), "%s/%" PRId64 "-s%d-%zu",
@@ -2832,7 +3146,7 @@
 +            if (!f) { return; }
 +            for (size_t i = 0; i < toks.size(); ++i) {
 +                f << (i ? " " : "") << toks[i];
-             }
++            }
 +            f << "\n";
 +            telemetry_prompt_bytes += toks.size() * 6;
 +        }
@@ -2849,7 +3163,7 @@
 +                        (double) telemetry_prompt_budget / 1e9);
 +            }
 +            telemetry_prompt_logged = telemetry_prompt_bytes;
-         }
++        }
 +        {
 +            // ms offsets from the start of prompt processing; a phase that did not happen stays null
 +            auto off = [&](int64_t t) {
@@ -2920,10 +3234,7 @@
 +    // | u64 len + data (spec). the header refuses states from another model or configuration -
 +    // a mismatched state would not fail loudly, it would produce garbage.
 +    //
- 
--        // find the slot that has at least n% prompt similarity
--        if (slot_prompt_similarity != 0.0f) {
--            float f_sim_best = 0;
++
 +    // [SNAPSHOT] identity of the loaded model, folded into every snapshot hash. Several servers may
 +    // share one snapshot directory - it is the natural way to run one LRU budget across all of them -
 +    // and the same token ids mean different things to different models. Without this the file names
@@ -2958,40 +3269,27 @@
 +        // two servers on different llama.cpp bases write incompatible bytes under identical names.
 +        // Measured 2026-09-20: pointing the service at a build with a different base made every
 +        // restore read a file that then did not fit, which is a wasted read at best - and the file
-+        // stays, so it recurs. Same argument as for the model identity above: seed the hash and the
-+        // names simply never meet.
++        // stays, so it recurs. Seed the hash and the names simply never meet.
 +        //
-+        //   code identity the library that actually implements the serialisation, found via
-+        //                 dladdr on llama_state_seq_get_size_ext and identified by its size and
-+        //                 mtime. The build string alone is not enough: these trees carry no git
-+        //                 metadata, so llama_build_info() reads "b0-unknown" for every one of them.
-+        //   build string  the upstream base when it IS populated (build number + commit)
-+        //   state size    the serialised size of an EMPTY sequence: the fixed part of the memory
-+        //                 layout (recurrent states, SWA caches). Catches local source changes to
-+        //                 the memory module that leave the build string untouched.
++        //   compat id     llama_state_seq_compat_id(): LLAMA_STATE_SEQ_VERSION, arch, the context
++        //                 parameters and RoPE setup per layer, and the layout of an empty memory
++        //                 state - exactly what decides whether a state can be read back. Upstream
++        //                 added it for its own disk cache (#32303). It replaces the library's size
++        //                 and mtime used before, which made EVERY rebuild orphan every file.
++        //   draft         the same for the draft context, whose state is in the file too
++        //   state size    the serialised size of an EMPTY sequence (kept: cheap, and it was here)
 +        //   ubatch/ctx    configuration the format depends on; a change made the header refuse the
 +        //                 file after reading it, now it is simply not found.
-+        mix_str(llama_build_info());
-+        {
-+            Dl_info di;
-+            struct stat st;
-+            const char * lib = dladdr((void *) &llama_state_seq_get_size_ext, &di) && di.dli_fname
-+                             ? di.dli_fname : "/proc/self/exe";
-+            if (stat(lib, &st) == 0) {
-+                mix((uint64_t) st.st_size);
-+                mix((uint64_t) st.st_mtime);
-+            }
-+            snapshot_code_id = lib;
-+        }
++        mix(llama_state_seq_compat_id(ctx_tgt));
++        mix(ctx_dft ? llama_state_seq_compat_id(ctx_dft) : 0);
++        snapshot_code_id = "compat " + std::to_string(llama_state_seq_compat_id(ctx_tgt));
 +        mix((uint64_t) llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE));
 +        mix((uint64_t) llama_n_ubatch(ctx_tgt));
 +        mix((uint64_t) llama_n_ctx_seq(ctx_tgt));
- 
--            for (server_slot & slot : slots) {
--                if (task.id_slot != -1 && slot.id != task.id_slot) {
++
 +        snapshot_model_seed = h;
-+        SRV_INF("snapshot state identity: %s, build %s, empty-sequence state %zu B -> seed %016llx\n",
-+                snapshot_code_id.c_str(), llama_build_info(),
++        SRV_INF("snapshot state identity: %s, empty-sequence state %zu B -> seed %016llx\n",
++                snapshot_code_id.c_str(),
 +                llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE),
 +                (unsigned long long) h);
 +    }
@@ -3147,8 +3445,8 @@
 +            auto victim = snapshot_files.end();
 +            for (auto it = snapshot_files.begin(); it != snapshot_files.end(); ++it) {
 +                if (!it->second.main.empty() || it->second.pending) {
-                     continue;
-                 }
++                    continue;
++                }
 +                if (victim == snapshot_files.end() || it->second.last_used < victim->second.last_used) {
 +                    victim = it;
 +                }
@@ -4064,6 +4362,11 @@
 +                        slot.stats.tel_hints_dropped++;
 +                        continue;
 +                    }
++                    if (H < snapshot_min_tokens) {
++                        SLT_WRN(slot, "[hint] %s: dropped, %d tokens is below --snapshot-min-tokens %d\n", h.desc.c_str(), H, snapshot_min_tokens);
++                        slot.stats.tel_hints_dropped++;
++                        continue;
++                    }
 +                    const std::string name = snapshot_name(snapshot_hash(toks, H), H);
 +                    if (snapshot_files.count(name)) {
 +                        snapshot_touch(name);
@@ -4135,6 +4438,39 @@
 +            slot.stats.tel_snap_saved = n;
 +            SLT_INF(slot, "[hint] snapshot at the end of generation: %d tokens\n", n);
 +        }
++    }
++
++    // [ANALYZER] Anthropic's cache_creation_input_tokens: the prompt tokens this request put into a
++    // cache at a cache_control breakpoint - from what was reused up to the deepest breakpoint that was
++    // actually honoured: a checkpoint sits there (ttl 5m), or a snapshot covers it (ttl 1h). A
++    // breakpoint that was dropped (no --snapshot-path, re-prefill budget, media behind it) created
++    // nothing and is not counted.
++    int32_t cache_created_tokens(const server_slot & slot) const {
++        if (!slot.task) {
++            return 0;
++        }
++        int32_t best = 0;
++        for (const auto & h : slot.task->snap_hints) {
++            if (!h.structured || h.n_tokens <= 0 || h.n_tokens <= best) {
++                continue;
++            }
++            bool done = false;
++            if (h.kind == 1) {
++                for (const auto & ck : slot.prompt.checkpoints) {
++                    // the checkpoint sits at the hinted position, or one token before it (seam)
++                    if (ck->n_tokens == h.n_tokens || ck->n_tokens + 1 == h.n_tokens) {
++                        done = true;
++                        break;
++                    }
++                }
++            } else {
++                done = slot.snap_cover >= h.n_tokens;
++            }
++            if (done) {
++                best = h.n_tokens;
++            }
++        }
++        return std::max(0, best - (int32_t) slot.stats.n_prompt_cached);
 +    }
 +
 +    // the prefill has reached a planned stop: do what was planned there and arm the next one
@@ -4226,6 +4562,10 @@
 +            return;
 +        }
 +
++        // upstream's marker for cells another sequence holds too: it blocks the cache-reuse shift and
++        // tells the KV preemption that freeing this slot does not free those cells
++        slot.shares_cells  = true;
++        from->shares_cells = true;
 +        slot.stats.tel_merged = (int32_t) n_share;
 +        SLT_INF(slot, "[kv-share] merged %zu of %zu cells into slot %d in %.0f ms (%.2f GB of KV freed)\n",
 +                n_share, slot.prompt.tokens.size(), from->id, (ggml_time_us() - t0) / 1000.0,
@@ -4873,28 +5213,29 @@
 +        return true;
 +    }
 +
-+    server_slot * get_available_slot(const server_task & task) {
++    // [SLOT_EVICT] --slot-evict-policy cost: the patch's slot picker. Decides only, like
++    // server_slot_sched::select() - the caller applies the plan (prompt cache in update_prompt_cache()).
++    // lru does not come here: it is upstream's select() unchanged.
++    server_slot_plan pick_slot_cost(const server_task & task) {
 +        server_slot * ret = nullptr;
-+
-+        snapshot_collect(); // [SNAPSHOT] finished background writes into the index
 +
 +        bool update_cache = false;
 +
-+        // [TELEMETRY] the picker decides a request's fate and its reasoning is invisible at INFO
-+        // level. record one line per candidate; launch_slot_with_task moves this onto the chosen
-+        // slot, so it ends up in that request's detail record.
-+        pick_t = ggml_time_us();
-+        pick_trace.clear();
-+        pick_f_keep    = -1.0f;
-+        pick_reprefill = -1;
++        // upstream's rule: a new request would take the cells that a paused (preempted) request
++        // needs to resume, so it waits
++        for (const auto & s : slots) {
++            if (s.state == SLOT_STATE_PREEMPTED) {
++                return {};
++            }
++        }
 +
 +        // if a specific slot is requested, use it (still goes through cache update logic below)
 +        if (task.id_slot != -1) {
-+            ret = get_slot_by_id(task.id_slot);
++            ret = get_slot_by_id(task.id_slot % (int) slots.size());
 +            if (ret) {
 +                // a busy slot is returned untouched, the caller defers the task
 +                if (ret->is_processing()) {
-+                    return ret;
++                    return { ret->id, false };
 +                }
 +
 +                SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
@@ -4902,7 +5243,7 @@
 +        }
 +
 +        // find the slot that has at least n% prompt similarity
-+        if (slot_prompt_similarity != 0.0f) {
++        if (slot_sched.slot_prompt_similarity != 0.0f) {
 +            float  f_sim_best = 0;
 +            size_t best_reprefill = std::numeric_limits<size_t>::max(); // [SLOT_EVICT]
 +
@@ -5023,43 +5364,37 @@
 +                        continue;
 +                    }
 +                    pick_note(slot, lcp_len, slot_len, restore_at, -1, "continuation candidate");
- 
--                // skip the slot if it is not available
--                if (slot.is_processing()) {
--                    SLT_TRC(slot, " - skipping, is_processing = %d\n", slot.is_processing());
--                    continue;
--                }
++
 +                    SLT_TRC(slot, " - continuation candidate: re-prefill %zu (lcp = %zu of %zu, restore at %zu)\n",
 +                            n_reprefill, lcp_len, slot_len, restore_at);
- 
--                const auto & tokens = slot.prompt.tokens;
++
 +                    // the slot that has to recompute the least wins
 +                    if (ret == nullptr || n_reprefill < best_reprefill) {
 +                        best_reprefill = n_reprefill;
 +                        f_sim_best     = float(restore_at) / task.tokens.size();
 +                        ret            = &slot;
 +                    }
- 
--                // skip the slot if it does not contains cached tokens
--                if (tokens.empty()) {
--                    SLT_TRC(slot, "%s", " - skipping, slot is empty\n");
-                     continue;
-                 }
- 
--                // fraction of the Longest Common Prefix length with respect to the input prompt length
--                const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-                 const float f_sim_cur = float(lcp_len) / task.tokens.size();
- 
-                 SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
-@@ -1860,21 +4714,40 @@
- 
-             if (ret != nullptr) {
-                 const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
++
++                    continue;
++                }
++
++                const float f_sim_cur = float(lcp_len) / task.tokens.size();
++
++                SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_sched.slot_prompt_similarity);
++
++                // select the current slot if the criteria match
++                if (f_sim_cur > f_sim_best && f_sim_cur > slot_sched.slot_prompt_similarity) {
++                    f_sim_best = f_sim_cur;
++
++                    ret = &slot;
++                }
++            }
++
++            if (ret != nullptr) {
++                const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
 +                {
- 
-                 if (task.id_slot == -1) {
--                    SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
--                            f_sim_best, slot_prompt_similarity, f_keep);
++
++                if (task.id_slot == -1) {
 +                    if (evict.enabled) {
 +                        // no bound is compared any more (slot-match-tail is gone): the cheapest
 +                        // candidate wins, so print what it costs, not a limit that is not applied
@@ -5069,14 +5404,14 @@
 +                        pick_reprefill = (int32_t) best_reprefill;
 +                    } else {
 +                        SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
-+                                f_sim_best, slot_prompt_similarity, f_keep);
++                                f_sim_best, slot_sched.slot_prompt_similarity, f_keep);
 +                    }
-                 }
- 
-                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                 if (f_keep < 0.5f) {
-                     update_cache = true;
-                 }
++                }
++
++                // if we are about to lose a large portion of the existing context - save it in the prompt cache
++                if (f_keep < 0.5f) {
++                    update_cache = true;
++                }
 +
 +                // [SNAPSHOT] a slot picked as a continuation still counts as "fresh" when most of its
 +                // content is discarded: with slot-match-tail an unrelated prompt sharing only the template
@@ -5086,19 +5421,22 @@
 +                ret->snap_fresh = !evict.enabled && f_keep < 0.5f;
 +                ret->stats.tel_continuation = true;
 +                }
-             }
-         }
- 
-         // find an empty slot, or the one that has been least recently used
--        if (ret == nullptr) {
++            }
++        }
++
++        // find an empty slot, or the one that has been least recently used
 +        if (ret == nullptr && !evict.enabled) {
-             const auto free_slots = get_free_slots(1, -1);
- 
-             if (!free_slots.empty()) {
-@@ -1886,6 +4759,41 @@
-             }
-         }
- 
++            const auto free_slots = get_free_slots(1, -1);
++
++            if (!free_slots.empty()) {
++                ret = free_slots[0];
++
++                SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt.n_tokens(), ret->t_last_used);
++
++                update_cache = true;
++            }
++        }
++
 +        // [SLOT_EVICT] stage A: pick the slot that is cheapest to rebuild, not the oldest one
 +        if (ret == nullptr && evict.enabled) {
 +            const int64_t t_now = ggml_time_us();
@@ -5134,79 +5472,25 @@
 +            }
 +        }
 +
-         if (ret) {
-             update_cache = update_cache && prompt_cache;
++        if (ret == nullptr) {
++            return {};
++        }
  
-@@ -1899,11 +4807,64 @@
+-    server_slot * get_slot_by_id(int id_slot) {
+-        // note: allow id_slot to be out of bounds (wrap around)
+-        id_slot = id_slot % slots.size();
++        // cache prompts only for the tasks that reuse them
++        return { ret->id, update_cache && prompt_cache && !task.is_stateless() };
++    }
  
-                 ret->prompt_save(*prompt_cache);
- 
--                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
-+                // [SNAPSHOT] under the cost policy the RAM tier is asked the question a live slot is
-+                // asked: is this prompt a continuation of the entry - a pure append, or a checkpoint
-+                // at or before the point where it parts? A stranger sharing a long document parts
-+                // where its own question starts and finds none there. Without this test the RAM tier
-+                // handed it the most similar entry anyway: the entry left the RAM tier, the stranger
-+                // overwrote it, and since the restore counted as a continuation the prompt was not a
-+                // fresh sighting either, so the prefix index never saw the shared document (measured
-+                // with the index test: index size 0 throughout, the expected file never written).
-+                std::function<bool(const server_prompt_cache_state &)> accept;
-+                if (evict.enabled) {
-+                    accept = [&task](const server_prompt_cache_state & e) {
-+                        const size_t len = e.prompt.tokens.size();
-+                        const size_t lcp = e.prompt.tokens.get_common_prefix(task.tokens);
-+                        if (lcp >= len) {
-+                            return lcp > 0;
-+                        }
-+                        for (const auto & cp : e.prompt.checkpoints) {
-+                            if (cp->n_tokens > 0 && (size_t) cp->n_tokens <= lcp) {
-+                                return true;
-+                            }
-+                        }
-+                        return false;
-+                    };
-+                }
-+                // [SNAPSHOT] what the RAM tier restored may be THIS very conversation. snap_fresh was
-+                // decided a few lines above on what the slot held BEFORE the load - with
-+                // --cache-idle-slots that is nothing, hence "fresh" - and the prompt-start path
-+                // discards a fresh slot. So the restore was undone again and the turn paid a full
-+                // re-prefill. Reported by HanyuMasashi-AB (issue #1) with a reproduction we could not
-+                // see here, because this machine runs cache-ram = 0: it happens every time an idle
-+                // conversation resumes behind any other request. Measured there: 79 274 tokens
-+                // re-prefilled, 34.1 s, against 22 tokens and 2.0 s with the fix.
-+                //
-+                // Under the cost policy the accept test above already made the loaded entry a
-+                // continuation. Under lru the RAM tier picks by similarity, as upstream does, and the
-+                // loaded content is judged afterwards with the measure the lru branch uses - and
-+                // only in that direction: a loaded prompt that is NOT this conversation stays fresh
-+                // and goes back down a tier before being discarded.
-+                bool found = false;
-+                if (!ret->prompt_load(*prompt_cache, task.tokens, accept, &found)) {
-                     ret->prompt_clear();
-+                } else if (found && evict.enabled) {
-+                    SLT_INF(*ret, "prompt cache restored a continuation (n = %zu), keeping it\n", ret->prompt.tokens.size());
-+                    ret->snap_fresh = false;
-+                    ret->stats.tel_continuation = true;
-+                } else if (found && ret->snap_fresh) {
-+                    const size_t n_loaded = ret->prompt.tokens.size();
-+                    const float  f_keep   = (float) ret->prompt.tokens.get_common_prefix(task.tokens) / (float) n_loaded;
-+                    if (f_keep >= 0.5f) {
-+                        SLT_INF(*ret, "prompt cache restored a continuation (f_keep = %.3f, n = %zu), keeping it\n",
-+                                f_keep, n_loaded);
-+                        ret->snap_fresh = false;
-+                        ret->stats.tel_continuation = true;
-+                    }
-                 }
- 
-                 prompt_cache->update();
-+                snapshot_writeback();
- 
-                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
-             }
-@@ -1917,6 +4878,234 @@
-     //       - smarter decision which slot to clear (LRU or longest prompt?)
-     //       - move slot to level 2 cache instead of removing?
-     //       - instead of purging, try to store and resume later?
+-        for (server_slot & slot : slots) {
+-            if (slot.id == id_slot) {
+-                return &slot;
++    // return true if at least one slot has been cleared
++    // TODO: improve logic
++    //       - smarter decision which slot to clear (LRU or longest prompt?)
++    //       - move slot to level 2 cache instead of removing?
++    //       - instead of purging, try to store and resume later?
 +    // [SLOT_EVICT] garbage collection, not a landfill (operator, 2026-09-09): a class 0 or 1 slot holds
 +    // cells that raise n_kv for EVERYONE, because n_kv is the highest occupied cell position across all
 +    // sequences - measured: a 500-token request decodes at 16.6 t/s next to an idle 36k session instead
@@ -5258,7 +5542,7 @@
 +            if (slot.is_processing()) {
 +                SLT_WRN(slot, "[snapshot] shutdown: slot is mid-request (%zu tokens), nothing kept\n", slot.prompt.tokens.size());
 +                continue;
-+            }
+             }
 +            snapshot_dump_slot(slot);   // keeps its own growing-turns gate
 +            n_offered++;
 +        }
@@ -5283,15 +5567,24 @@
 +        // try_clear_idle_slots() and [TAG_IDLE_SLOT_CLEAR].
 +        if (!evict.enabled || !params_base.kv_unified) {
 +            return;
-+        }
-+
+         }
+ 
+-        return nullptr;
+-    }
 +        const int64_t t_now = ggml_time_us();
-+
+ 
+-    server_slot * get_slot_by_cmpl_id(const std::string & cmpl_id) {
+-        if (cmpl_id.empty()) {
+-            return nullptr;
+-        }
 +        for (auto & slot : slots) {
 +            if (slot.is_processing() || slot.prompt.tokens.size() == 0) {
 +                continue;
 +            }
-+
+ 
+-        for (server_slot & slot : slots) {
+-            if (slot.is_processing() && slot.task && slot.task->params.oaicompat_cmpl_id == cmpl_id) {
+-                return &slot;
 +            const double age_s = slot_age_s(slot, t_now);
 +            const bool   expired = evict.ttl_s > 0.0 && age_s > evict.ttl_s;
 +            const int    cls = (int) (slot_value(slot, t_now, evict) / 1e6);
@@ -5310,14 +5603,15 @@
 +                SLT_DBG(slot, "[gc] keeping slot: one-shot still inside the grace window (%.0f of %.0f s)\n",
 +                        age_s, evict.grace_s);
 +                continue;
-+            }
+             }
 +
 +            SLT_INF(slot, "[gc] releasing slot: class %d, n = %zu, assistant turns = %d, idle %.0fs%s\n",
 +                    cls, slot.prompt.tokens.size(), slot.n_asst, age_s, expired ? " (ttl)" : "");
 +            slot_release(slot);
-+        }
+         }
 +    }
-+
+ 
+-        return nullptr;
 +    // [TELEMETRY] one complete line per finished request - permanently on (operator decision
 +    // 2026-09-10: "logge alle Requests komplett, bis ich es explizit disablen lasse"). the point is
 +    // understanding usage patterns, so every input of every decision is in here, not a summary:
@@ -5433,12 +5727,104 @@
 +        telemetry_out.flush();
 +
 +        request_dump(slot);
-+    }
-+
-     bool try_clear_idle_slots() {
-         bool res = false;
+     }
  
-@@ -1931,8 +5120,7 @@
+     std::vector<server_slot_info> get_slot_infos() const {
+@@ -2117,10 +5369,13 @@
+ 
+                 if (params_base.kv_unified) {
+                     // [TAG_IDLE_SLOT_CLEAR]
+-                    slot.prompt_clear();
++                    // [SNAPSHOT] via slot_release: what the RAM tier refused (larger
++                    // than its whole limit) goes to disk instead of nowhere
++                    slot_release(slot);
+                 }
+             }
+         }
++        snapshot_writeback();
+     }
+ 
+     // call only when the task is sure to launch on the slot
+@@ -2133,7 +5388,32 @@
+ 
+         const auto lora = get_task_lora(task);
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        // [SNAPSHOT] under the cost policy the RAM tier is asked the question a live slot is
++        // asked: is this prompt a continuation of the entry - a pure append, or a checkpoint
++        // at or before the point where it parts? A stranger sharing a long document parts
++        // where its own question starts and finds none there. Without this test the RAM tier
++        // handed it the most similar entry anyway: the entry left the RAM tier, the stranger
++        // overwrote it, and since the restore counted as a continuation the prompt was not a
++        // fresh sighting either, so the prefix index never saw the shared document.
++        server_prompt_cache_accept accept;
++        if (evict.enabled) {
++            accept = [&task](const server_prompt_cache_state & e) {
++                const size_t len = e.prompt.tokens.size();
++                const size_t lcp = e.prompt.tokens.get_common_prefix(task.tokens);
++                if (lcp >= len) {
++                    return lcp > 0;
++                }
++                for (const auto & cp : e.prompt.checkpoints) {
++                    if (cp->n_tokens > 0 && (size_t) cp->n_tokens <= lcp) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++        }
++
++        bool found = false;
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, accept, &found)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -2143,13 +5423,43 @@
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, accept, &found)) {
+                     slot.prompt_clear();
++                    found = false;
+                 }
++            } else {
++                found = false;
++            }
++        }
++
++        // [SNAPSHOT] what the RAM tier restored may be THIS very conversation. snap_fresh was
++        // decided on what the slot held BEFORE the load - with --cache-idle-slots that is nothing,
++        // hence "fresh" - and the prompt-start path discards a fresh slot. So the restore was undone
++        // again and the turn paid a full re-prefill (issue #1: 79 274 tokens re-prefilled, 34.1 s,
++        // against 22 tokens and 2.0 s with the fix).
++        //
++        // Under the cost policy the accept test above already made the loaded entry a continuation.
++        // Under lru the RAM tier picks by similarity, as upstream does, and the loaded content is
++        // judged afterwards with the measure the lru branch uses - and only in that direction: a
++        // loaded prompt that is NOT this conversation stays fresh and goes back down a tier before
++        // being discarded.
++        if (found && evict.enabled) {
++            SLT_INF(slot, "prompt cache restored a continuation (n = %zu), keeping it\n", slot.prompt.tokens.size());
++            slot.snap_fresh = false;
++            slot.stats.tel_continuation = true;
++        } else if (found && slot.snap_fresh && slot.prompt.tokens.size() > 0) {
++            const size_t n_loaded = slot.prompt.tokens.size();
++            const float  f_keep   = (float) slot.prompt.tokens.get_common_prefix(task.tokens) / (float) n_loaded;
++            if (f_keep >= 0.5f) {
++                SLT_INF(slot, "prompt cache restored a continuation (f_keep = %.3f, n = %zu), keeping it\n",
++                        f_keep, n_loaded);
++                slot.snap_fresh = false;
++                slot.stats.tel_continuation = true;
+             }
+         }
+ 
+         prompt_cache->update();
++        snapshot_writeback();
+ 
+         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+     }
+@@ -2173,8 +5483,7 @@
  
              if (slot.prompt.n_tokens() > 0) {
                  SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
@@ -5448,7 +5834,7 @@
  
                  res = true;
  
-@@ -2136,6 +5324,16 @@
+@@ -2396,6 +5705,16 @@
              send_partial_response(slot, {}, false, true);
          }
  
@@ -5465,7 +5851,23 @@
          // reset server kill-switch counter
          n_empty_consecutive = 0;
  
-@@ -2708,7 +5906,10 @@
+@@ -2641,6 +5960,7 @@
+         res->n_decoded             = slot.stats.n_gen;
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
++        res->n_prompt_tokens_cache_created = cache_created_tokens(slot);
+         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+ 
+         res->verbose           = slot.task->params.verbose;
+@@ -2702,6 +6022,7 @@
+         res->n_decoded             = slot.stats.n_gen;
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
++        res->n_prompt_tokens_cache_created = cache_created_tokens(slot);
+         res->n_tokens_cached       = slot.prompt.n_tokens();
+         res->has_new_line          = slot.has_new_line;
+         res->stopping_word         = slot.stopping_word;
+@@ -2963,7 +6284,10 @@
              // keep the state that the child task is about to overwrite
              if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                  prompt_cache->update();
@@ -5476,7 +5878,7 @@
  
              int id_child = parent_task.child_tasks[idx].id;
              if (!launch_slot_with_task(*slot, std::move(parent_task.child_tasks[idx]))) {
-@@ -2730,6 +5931,168 @@
+@@ -2985,6 +6309,168 @@
      }
  
      // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -5645,7 +6047,23 @@
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
-@@ -2754,13 +6117,48 @@
+@@ -2998,7 +6484,15 @@
+                 --it;
+                 const auto & cur = **it;
+ 
++                // [PROBE] a position the probe computed or a hint declared is where the next turn
++                // resumes; thinning by spacing must not take it - the cap below has its own ranking
++                const int32_t n_cur = (int32_t) cur.n_tokens;
++                const bool pinned =
++                    snap_stop_wants_ckpt(slot, n_cur) ||
++                    std::find(slot.ckpt_pinned_soft.begin(), slot.ckpt_pinned_soft.end(), n_cur) != slot.ckpt_pinned_soft.end();
++
+                 const bool keep =
++                    pinned ||
+                     cur.id_task == id_task ||
+                     it == slot.prompt.checkpoints.begin() ||
+                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+@@ -3017,13 +6511,48 @@
          }
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -5699,7 +6117,7 @@
          }
  
          // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-@@ -2786,10 +6184,13 @@
+@@ -3049,10 +6578,13 @@
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -5717,7 +6135,7 @@
  
          slot.prompt.checkpoints.push_back(std::move(ckpt));
  
-@@ -2797,6 +6198,9 @@
+@@ -3060,6 +6592,9 @@
                  "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                  (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                  cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -5727,8 +6145,50 @@
      }
  
      // checkpoints are appended to the slot save file, after the llama state payload
-@@ -3067,6 +6471,46 @@
-                         break;
+@@ -3113,12 +6648,20 @@
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
++        // [SLOT_EVICT] stateless checkpoints (positions only) are not written: the reader rejects an
++        // empty state, and a position means nothing outside the live slot
++        uint32_t count = 0;
++        for (const auto & ckpt : slot.prompt.checkpoints) {
++            count += ckpt->data_tgt.empty() ? 0 : 1;
++        }
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+         for (const auto & ckpt : slot.prompt.checkpoints) {
+             const auto & cur = *ckpt;
++            if (cur.data_tgt.empty()) {
++                continue;
++            }
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -3310,7 +6853,18 @@
+ 
+                     const int id_task = task.id;
+ 
+-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
++                    snapshot_collect(); // [SNAPSHOT] finished background writes into the index
++
++                    // [TELEMETRY] the picker decides a request's fate and its reasoning is invisible at INFO
++                    // level. record one line per candidate; launch_slot_with_task moves this onto the chosen
++                    // slot, so it ends up in that request's detail record.
++                    pick_t = ggml_time_us();
++                    pick_trace.clear();
++                    pick_f_keep    = -1.0f;
++                    pick_reprefill = -1;
++
++                    const auto plan = evict.enabled ? pick_slot_cost(task)
++                                                    : slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+ 
+@@ -3344,6 +6898,60 @@
+                         }
                      }
  
 +                    // [SLOT_EVICT] concurrency cap: the slot count is kept for warm-prefix affinity,
@@ -5771,25 +6231,24 @@
 +                        break;
 +                    }
 +
-                     if (task.is_parent()) {
-                         // try getting free slots for all child tasks
-                         size_t n_child_tasks = task.child_tasks.size();
-@@ -3097,10 +6541,13 @@
- 
-                                 if (params_base.kv_unified) {
-                                     // [TAG_IDLE_SLOT_CLEAR]
--                                    slot.prompt_clear();
-+                                    // [SNAPSHOT] via slot_release: what the RAM tier refused (larger
-+                                    // than its whole limit) goes to disk instead of nowhere
-+                                    slot_release(slot);
-                                 }
-                             }
-                         }
-+                        snapshot_writeback();
-                     }
-                 } break;
-             case SERVER_TASK_TYPE_CANCEL:
-@@ -3108,6 +6555,45 @@
++                    // [SNAPSHOT] under lru the slot comes from upstream's select(): a slot matched by
++                    // similarity is a continuation unless most of it is discarded (f_keep < 0.5, the
++                    // server's own measure, which drives the prompt cache the same way); a free/LRU slot
++                    // keeps snap_fresh = true. A slot taken as a continuation is by definition not a new
++                    // sighting of its prefix.
++                    if (!evict.enabled && slot->prompt.tokens.size() > 0 && slot_sched.slot_prompt_similarity != 0.0f) {
++                        const size_t lcp = slot->prompt.tokens.get_common_prefix(task.tokens);
++                        if ((float) lcp / task.tokens.size() > slot_sched.slot_prompt_similarity) {
++                            const float f_keep = (float) lcp / slot->prompt.tokens.size();
++                            slot->snap_fresh = f_keep < 0.5f;
++                            slot->stats.tel_continuation = true;
++                        }
++                    }
++
+                     // the task is not deferred past this point
+                     if (plan.update_cache && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+@@ -3381,6 +6989,45 @@
                      // release slot linked with the task id
                      for (auto & slot : slots) {
                          if (slot.task && slot.task->id == task.id_target) {
@@ -5835,7 +6294,7 @@
                              slot.release();
                              break;
                          }
-@@ -3217,7 +6703,19 @@
+@@ -3494,7 +7141,19 @@
                              n_idle_slots++;
                          }
  
@@ -5856,7 +6315,7 @@
                      }
                      SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
  
-@@ -3594,6 +7092,11 @@
+@@ -3874,6 +7533,11 @@
                  return; // skip further processing
  
              } else {
@@ -5868,7 +6327,7 @@
                  SRV_DBG("%s", "posting NEXT_RESPONSE\n");
  
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-@@ -4063,7 +7566,7 @@
+@@ -4364,7 +8028,7 @@
  
              iterate(order, [&](server_slot & slot) {
                  if (!add_ok || batch.size() >= n_batch) {
@@ -5877,7 +6336,7 @@
                  }
  
                  if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-@@ -4132,6 +7635,175 @@
+@@ -4454,6 +8118,175 @@
                          }*/
  
                          // keep track how many tokens we can reuse from the previous state
@@ -6053,7 +6512,7 @@
                          int n_past = 0;
  
                          // empty prompt passed -> release the slot and send empty response
-@@ -4139,6 +7811,7 @@
+@@ -4461,6 +8294,7 @@
                              SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
  
                              slot.print_timings();
@@ -6061,39 +6520,43 @@
                              send_final_response(slot);
                              slot.release();
  
-@@ -4370,8 +8043,10 @@
-                                         const auto & cur = **it;
+@@ -4672,8 +8506,10 @@
+                                     const auto & cur = *reuse.ckpt;
  
-                                         // restore the context checkpoint
--                                        if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
--                                            !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-+                                        // a stateless entry is a position only: seq_rm below reaches it
-+                                        if (!cur.data_tgt.empty() &&
-+                                            (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-+                                             !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
-                                             if (cur.id_task != -1) {
-                                                 GGML_ABORT("failed to restore context checkpoint\n");
-                                             }
-@@ -4385,11 +8060,17 @@
-                                         const auto & cur = **it;
- 
+                                     // restore the context checkpoint
+-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
++                                    // a stateless entry is a position only: seq_rm below reaches it
++                                    if (!cur.data_tgt.empty() &&
++                                        (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
++                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
+                                         if (cur.id_task != -1) {
+                                             GGML_ABORT("failed to restore context checkpoint\n");
+                                         }
+@@ -4682,9 +8518,21 @@
+                                         reuse = {};
+                                     } else {
                                          // restore the draft's speculative state
 -                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 +                                        if (!cur.data_tgt.empty()) {
 +                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 +                                        }
  
-                                         pos_next = std::min(pos_next, std::max(cur.pos_min + 1, cur.pos_max));
-                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) cur.n_tokens);
-                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_past, (float) cur.size() / 1024 / 1024);
-+                                        slot.stats.t_ckpt = ggml_time_us();
-+                                        slot.stats.tel_hit       = 2;
-+                                        slot.stats.tel_ckpt_rank = (int32_t) std::distance(slot.prompt.checkpoints.rbegin(), it);
-+                                        slot.stats.tel_ckpt_pos  = (int32_t) cur.n_tokens;
+                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
++                                        slot.stats.t_ckpt   = ggml_time_us();
++                                        slot.stats.tel_hit  = 2;
++                                        {
++                                            int32_t rank = 0;
++                                            for (auto rit = slot.prompt.checkpoints.rbegin(); rit != slot.prompt.checkpoints.rend() && *rit != reuse.ckpt; ++rit) {
++                                                rank++;
++                                            }
++                                            slot.stats.tel_ckpt_rank = rank;
++                                        }
++                                        slot.stats.tel_ckpt_pos = (int32_t) cur.n_tokens;
                                      }
+                                 }
  
-                                     if (do_reset) {
-@@ -4415,6 +8096,70 @@
+@@ -4711,6 +8559,74 @@
                              }
                          }
  
@@ -6109,10 +6572,14 @@
 +                            slot.snap_cover  = found.first;
 +                            // a slot picked by score may share a few tokens by chance; borrowing cells from
 +                            // another slot or a snapshot that reaches further replaces that. borrowing wins on
-+                            // a tie: it needs no disk read and no extra KV. continuations keep their checkpoint.
-+                            if (fresh && found.first > n_past) {
++                            // a tie: it needs no disk read and no extra KV. continuations keep their checkpoint,
++                            // unless their way back fell short of a file by --snapshot-min-gap or more (no
++                            // checkpoint near the divergence); then the file, but not its session.
++                            const bool load = fresh ? found.first > n_past
++                                                    : found.first - n_past >= std::max(1, snapshot_min_gap);
++                            if (load) {
 +                                slot.stats.t_snap_begin = ggml_time_us();
-+                                const int32_t n_snap = snapshot_try_load(slot, found, true);
++                                const int32_t n_snap = snapshot_try_load(slot, found, fresh);
 +                                slot.stats.t_snap_end = ggml_time_us();
 +                                if (n_snap > 0) {
 +                                    n_past = n_snap;
@@ -6164,7 +6631,7 @@
                          // [TAG_PROMPT_LOGITS]
                          if (n_past == slot.task->n_tokens() && n_past > 0) {
                              SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
-@@ -4427,6 +8172,8 @@
+@@ -4723,6 +8639,8 @@
  
                          metrics.add_prompt_cached(n_past);
  
@@ -6173,7 +6640,7 @@
                          slot.prompt.tokens.keep_first(n_past);
  
                          // this is to signal the client that the request has started processing
-@@ -4496,15 +8243,23 @@
+@@ -4798,15 +8716,23 @@
                      // make checkpoints only for completion tasks
                      do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
  
@@ -6206,7 +6673,7 @@
  
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
                      if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
-@@ -4515,6 +8270,41 @@
+@@ -4817,6 +8743,41 @@
  
                      bool has_mtmd = false;
  
@@ -6248,7 +6715,7 @@
                      // check if we should process the mtmd chunk
                      while (true) {
                          auto cur_token_idx = slot.prompt.n_tokens();
-@@ -4581,6 +8371,12 @@
+@@ -4889,6 +8850,12 @@
                              break;
                          }
  
@@ -6261,8 +6728,8 @@
                          // if this is an alora request with pre-invocation
                          // tokens that are not cached, we need to stop filling
                          // this batch at those pre-invocation tokens.
-@@ -4602,33 +8398,23 @@
-                         }
+@@ -4908,33 +8875,23 @@
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                          slot.prompt.tokens.push_back(cur_tok);
  
 -                        // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -6304,7 +6771,7 @@
                                  break;
                              }
                          }
-@@ -4659,8 +8445,13 @@
+@@ -4970,8 +8927,13 @@
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -6320,7 +6787,7 @@
                              do_checkpoint = false;
                          }
                      }
-@@ -4677,8 +8468,36 @@
+@@ -4988,8 +8950,36 @@
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
@@ -6357,7 +6824,7 @@
                              slot.prompt.checkpoints.empty() ||
                              is_last_user_message || near_prompt_end ||
                              n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
-@@ -4687,8 +8506,12 @@
+@@ -4998,8 +8988,12 @@
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                      //       yet processed and therefore it is not part of the checkpoint.
                      if (do_checkpoint) {
@@ -6371,7 +6838,7 @@
                  }
  
                  if (!slot_batched) {
-@@ -4959,6 +8782,12 @@
+@@ -5356,6 +9350,12 @@
                  // prompt evaluated for next-token prediction
                  slot.state = SLOT_STATE_GENERATING;
  
@@ -6384,7 +6851,7 @@
                  if (slot.can_speculate()) {
                      common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                  }
-@@ -5008,6 +8837,8 @@
+@@ -5405,6 +9405,8 @@
              if (!process_token(result, slot)) {
                  // release slot because of stop condition
                  slot.print_timings();
@@ -6393,7 +6860,7 @@
                  send_final_response(slot);
                  slot.release();
  
-@@ -5152,6 +8983,8 @@
+@@ -5549,6 +9551,8 @@
  
                  if (!process_token(result, slot)) {
                      slot.print_timings();
@@ -6402,7 +6869,7 @@
                      send_final_response(slot);
                      slot.release();
  
-@@ -5306,6 +9139,8 @@
+@@ -5703,6 +9707,8 @@
  void server_context::start_loop() {
      auto & params = impl->params_base;
      impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
@@ -6411,7 +6878,7 @@
  }
  
  void server_context::terminate() {
-@@ -5474,6 +9309,118 @@
+@@ -5886,6 +9892,124 @@
              task.id = rd.get_new_id();
  
              task.tokens = std::move(inputs[i]);
@@ -6424,6 +6891,7 @@
 +                for (const auto & hj : json_value(sh, "hints", json::array())) {
 +                    snap_hint h;
 +                    h.kind    = json_value(hj, "kind", std::string("snap")) == "ckpt" ? 1 : 0;
++                    h.structured = json_value(hj, "src", std::string()) == "cache_control";
 +                    h.pending = json_value(hj, "pending", false);
 +                    h.live    = json_value(hj, "live", true);
 +                    // The analyzer answers in a distance from the END of the prompt, so the
@@ -6436,6 +6904,11 @@
 +                        h.n_tokens = to_end < 0
 +                            ? -1
 +                            : (int32_t) std::max<int64_t>(0, (int64_t) task.tokens.size() - to_end + off);
++                    }
++                    // a 1h cache_control breakpoint that cannot be a file still gets a checkpoint
++                    if (h.structured && h.kind == 0 && !h.pending &&
++                        (params.snapshot_path.empty() || h.n_tokens < params.snapshot_min_tokens)) {
++                        h.kind = 1;
 +                    }
 +                    const std::string where = h.pending    ? "end of generation"
 +                                            : h.n_tokens < 0 ? "UNRESOLVED"
@@ -6530,9 +7003,24 @@
              task.params = server_schema::eval_llama_cmpl_schema(
                      ctx_server.vocab,
                      params,
+@@ -6906,7 +11030,13 @@
+     this->post_anthropic_messages = [this](const server_http_req & req) {
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
++        json cache_breakpoints;
++        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), &cache_breakpoints);
++        // [ANALYZER] cache_control breakpoints travel next to the converted body, like
++        // __metadata_user_id; oaicompat_chat_params_parse() takes them out again
++        if (!cache_breakpoints.empty()) {
++            body["__cache_breakpoints"] = std::move(cache_breakpoints);
++        }
+         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+         SRV_DBG("converted request: %s\n", body.dump().c_str());
+         common_chat_session session;
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
-@@ -34,6 +34,9 @@
+@@ -35,6 +35,9 @@
      }
      const int  task_id     = task.id;
      const bool reset_timer = task_resets_idle_timer(task.type);
@@ -6542,18 +7030,34 @@
      QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
      if (front) {
          queue_tasks.push_front(std::move(task));
---- a/tools/server/server-task.cpp
-+++ b/tools/server/server-task.cpp
-@@ -1798,7 +1798,7 @@
-             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                     states.front().size() / (1024.0 * 1024.0));
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -293,7 +293,12 @@
+     // not created by a task, e.g. loaded from a file: nothing is known about them
+     const int id_task = prompt.checkpoints.back()->id_task;
+     if (id_task == -1) {
+-        return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
++        for (const auto & ckpt : prompt.checkpoints) {
++            if (!ckpt->data_tgt.empty()) {
++                res.push_back(ckpt);
++            }
++        }
++        return res;
+     }
  
--            states.pop_front();
-+            evict_oldest();
+     const common_prompt_checkpoint * ckpt_system = nullptr;
+@@ -313,6 +318,10 @@
          }
      }
  
-@@ -1830,12 +1830,33 @@
++    // [SLOT_EVICT] a stateless checkpoint (a position only, on a model with partial removal) means
++    // nothing outside the live slot - and an empty state would not load
++    res.erase(std::remove_if(res.begin(), res.end(), [](const auto & c) { return c->data_tgt.empty(); }), res.end());
++
+     return res;
+ }
+ 
+@@ -735,6 +744,8 @@
              /*.main =*/ std::move(state_data_tgt),
              /*.drft =*/ std::move(state_data_dft),
          },
@@ -6562,17 +7066,20 @@
      });
  
      return &states.back();
+@@ -753,11 +764,26 @@
  }
  
--bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-+void server_prompt_cache::evict_oldest() {
+ void server_prompt_cache::pop_oldest() {
 +    if (keep_evicted) {
++        // [SNAPSHOT] write-back: the server's disk tier takes it from here, on its own thread
 +        evicted.splice(evicted.end(), states, states.begin());
-+    } else {
-+        states.pop_front();
++        return;
 +    }
-+}
-+
+     save_to_disk(states.front());
+     states.pop_front();
+ }
+ 
+-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
 +bool server_prompt_cache::holds(const server_tokens & tokens) const {
 +    for (const auto & state : states) {
 +        if (state.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
@@ -6582,24 +7089,51 @@
 +    return false;
 +}
 +
-+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-+                               server_prompt_cache_hit * hit,
-+                               const std::function<bool(const server_prompt_cache_state &)> & accept) {
-     int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
++std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best,
++                                                                                               const server_prompt_cache_accept & accept) const {
+     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
  
-     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-@@ -1859,6 +1880,10 @@
-             continue;
-         }
+@@ -784,6 +810,11 @@
+ 
+         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
  
 +        if (accept && !accept(*it)) {
++            SRV_TRC("%s", "     - rejected by the slot picker's continuation test\n");
 +            continue;
 +        }
 +
-         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+         if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
              f_keep_best = f_keep_cur;
              f_sim_best  = f_sim_cur;
-@@ -1914,6 +1939,12 @@
+@@ -800,20 +831,22 @@
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot,
++                                     const server_prompt_cache_accept & accept) const {
+     int lcp = 0;
+     float f_keep = -1.0f;
+-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
++    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep, accept) != states.cend()) {
+         return true;
+     }
+ 
+     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot,
++                               server_prompt_cache_hit * hit, const server_prompt_cache_accept & accept) {
+     int lcp_best = 0;
+     float f_keep_best = -1.0f;
+-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
++    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best, accept);
+ 
+     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+         server_prompt_cache_state state;
+@@ -874,6 +907,12 @@
  
          prompt = std::move(it_best->prompt);
  
@@ -6610,26 +7144,112 @@
 +        }
 +
          states.erase(it_best);
-     }
  
-@@ -1925,7 +1956,7 @@
-         while (!states.empty() && size() > limit_size) {
-             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -4,6 +4,7 @@
+ #include "server-task.h"
  
--            states.pop_front();
-+            evict_oldest();
-         }
-     }
+ #include <filesystem>
++#include <functional>
+ #include <list>
+ #include <memory>
+ #include <optional>
+@@ -80,8 +81,15 @@
+     server_prompt prompt;
+     server_prompt_data data;
  
-@@ -1940,7 +1971,7 @@
-             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
++    // [SNAPSHOT] the rest of what a slot is: the draft's speculative state, and the slot's session -
++    // conversation class, what the probe learned, which positions a hint pinned (serialized by the
++    // slot, opaque here). With these an entry holds exactly what a snapshot file holds, in the same
++    // serialization, so moving it between the RAM tier and the disk tier is a copy.
++    std::vector<uint8_t> spec;
++    std::vector<uint8_t> session;
++
+     size_t size() const {
+-        size_t res = data.size();
++        size_t res = data.size() + spec.size() + session.size();
  
--            states.pop_front();
-+            evict_oldest();
-         }
-     }
+         for (const auto & ckpt : prompt.checkpoints) {
+             res += ckpt->size();
+@@ -165,6 +173,17 @@
+     server_prompt_cache_disk_stats stats;
+ };
  
++// [SNAPSHOT] what a load found besides the prompt it moved into the slot
++struct server_prompt_cache_hit {
++    bool found = false;
++    std::vector<uint8_t> spec;
++    std::vector<uint8_t> session;
++};
++
++// [SNAPSHOT] a filter on the candidates of a load: the slot picker's own continuation test, so that
++// the RAM tier is not asked a different question than a live slot
++using server_prompt_cache_accept = std::function<bool(const server_prompt_cache_state &)>;
++
+ // id of everything that makes a saved state unusable when it changes
+ std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+ 
+@@ -189,19 +208,33 @@
+ 
+     size_t n_tokens() const;
+ 
++    // [SNAPSHOT] entries the limits pushed out, oldest first. With the patch's disk tier behind this
++    // cache (--snapshot-path) they are kept here and written there instead of being lost (write-back);
++    // otherwise keep_evicted stays false and pop_oldest() goes to `disk` (or nowhere) as upstream does.
++    // Never both: the two disk tiers are mutually exclusive.
++    bool keep_evicted = false;
++    std::list<server_prompt_cache_state> evicted;
++
++    // [SNAPSHOT] does an entry already hold these tokens, or a prompt that extends them
++    bool holds(const server_tokens & tokens) const;
++
+     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+ 
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
++    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best,
++                                                                          const server_prompt_cache_accept & accept = nullptr) const;
+ 
+     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot,
++                    const server_prompt_cache_accept & accept = nullptr) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+     // n_ctx_slot: longer prompts are not loaded from the disk
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
++    // [SNAPSHOT] hit: what the entry carried besides the prompt (spec state, session); accept: see above
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot,
++              server_prompt_cache_hit * hit = nullptr, const server_prompt_cache_accept & accept = nullptr);
+ 
+     void update();
+ 
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -862,7 +862,8 @@
+         {"stop_sequence", stopping_word.empty() ? nullptr : json(stopping_word)},
+         {"usage", {
+             {"cache_read_input_tokens", n_prompt_tokens_cache},
+-            {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
++            {"cache_creation_input_tokens", n_prompt_tokens_cache_created},
++            {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache - n_prompt_tokens_cache_created},
+             {"output_tokens", n_decoded}
+         }}
+     };
+@@ -1450,7 +1451,8 @@
+                     {"stop_sequence", nullptr},
+                     {"usage", {
+                         {"cache_read_input_tokens", n_prompt_tokens_cache},
+-                        {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
++                        {"cache_creation_input_tokens", n_prompt_tokens_cache_created},
++                        {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache - n_prompt_tokens_cache_created},
+                         {"output_tokens", 0}
+                     }}
+                 }}
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -10,6 +10,8 @@
@@ -6641,7 +7261,7 @@
  #include "mtmd-helper.h"
  
  
-@@ -163,9 +165,26 @@
+@@ -169,9 +171,27 @@
          bool filter_tool_calls = false);
  };
  
@@ -6655,6 +7275,7 @@
 +    bool        live     = true;  // the marker stands after the last assistant turn (current statement);
 +                                  // false = carried along in history: keep, never buy back
 +    std::string desc;             // one line for the journal and the telemetry
++    bool        structured = false; // from Anthropic cache_control, not from an in-band marker
 +};
 +
  struct server_task {
@@ -6668,7 +7289,7 @@
      // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
      size_t index = 0; // used when there are multiple prompts (batch request)
  
-@@ -185,6 +204,39 @@
+@@ -191,6 +211,39 @@
      task_params   params;
      server_tokens tokens;
  
@@ -6708,67 +7329,27 @@
      // only used by CLI, this allow tokenizing CLI inputs on server side
      // we need this because mtmd_context and vocab are not accessible outside of server_context
      bool                    cli = false;
-@@ -721,8 +773,15 @@
-     server_prompt prompt;
-     server_prompt_data data;
+@@ -428,6 +481,7 @@
+     int32_t n_decoded;
+     int32_t n_prompt_tokens;
+     int32_t n_prompt_tokens_cache;
++    int32_t n_prompt_tokens_cache_created = 0; // [ANALYZER] prompt tokens newly cached at a cache_control breakpoint
+     int32_t n_tokens_cached;
+     bool has_new_line;
+     std::string stopping_word;
+@@ -497,6 +551,7 @@
+     int32_t n_decoded;
+     int32_t n_prompt_tokens;
+     int32_t n_prompt_tokens_cache;
++    int32_t n_prompt_tokens_cache_created = 0; // [ANALYZER] see server_task_result_cmpl_final
  
-+    // [SNAPSHOT] the rest of what a slot is: the draft's speculative state, and the slot's session -
-+    // conversation class, what the probe learned, which positions a hint pinned (serialized by the
-+    // slot, opaque here). With these an entry holds exactly what a snapshot file holds, in the same
-+    // serialization, so moving it between the RAM tier and the disk tier is a copy.
-+    std::vector<uint8_t> spec;
-+    std::vector<uint8_t> session;
-+
-     size_t size() const {
--        size_t res = data.size();
-+        size_t res = data.size() + spec.size() + session.size();
- 
-         for (const auto & ckpt : prompt.checkpoints) {
-             res += ckpt->size();
-@@ -732,6 +791,13 @@
+     bool post_sampling_probs;
+     bool is_progress = false;
+@@ -707,3 +762,4 @@
+         return new server_task_result_router(*this);
      }
  };
- 
-+// [SNAPSHOT] what a load found besides the prompt it moved into the slot
-+struct server_prompt_cache_hit {
-+    bool found = false;
-+    std::vector<uint8_t> spec;
-+    std::vector<uint8_t> session;
-+};
 +
- struct server_prompt_cache {
-     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-@@ -750,11 +816,28 @@
- 
-     size_t n_tokens() const;
- 
-+    // [SNAPSHOT] entries the limits pushed out, oldest first. With a disk tier behind this cache they
-+    // are written there instead of being lost (write-back); without one keep_evicted stays false and
-+    // they are dropped as before.
-+    bool keep_evicted = false;
-+    std::list<server_prompt_cache_state> evicted;
-+
-     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
- 
--    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
-+    // [SNAPSHOT] does an entry already hold these tokens, or a prompt that extends them
-+    bool holds(const server_tokens & tokens) const;
-+
-+    // [SNAPSHOT] `accept`, when given, narrows the candidates to entries the caller would take - the
-+    // slot picker's own continuation test, so that the RAM tier is not asked a different question
-+    // than a live slot
-+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-+              server_prompt_cache_hit * hit = nullptr,
-+              const std::function<bool(const server_prompt_cache_state &)> & accept = nullptr);
- 
-     void update();
-+
-+private:
-+    void evict_oldest();
- };
- 
- // used exclusively by router mode
 --- a/tools/server/tests-snap/README.md
 +++ b/tools/server/tests-snap/README.md
 @@ -0,0 +1,123 @@

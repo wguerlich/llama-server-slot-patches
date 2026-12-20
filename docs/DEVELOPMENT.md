@@ -3,7 +3,7 @@
 ## Layout
 
 ```
-patches/upstream-32bdc3a/     the series, one file per patch
+patches/upstream-18e1bd7/     the series, one file per patch
 scripts/apply.sh               apply, with a dry run against a copy first
 scripts/verify.sh              report which parts are present in a tree
 scripts/hunks.py               split a diff, drop hunks, write it back
@@ -32,8 +32,8 @@ plus two additions: `tools/server/server-analyzer.h` (the hint channel) and
 ## Applying and checking
 
 ```bash
-scripts/apply.sh upstream-32bdc3a /path/to/llama.cpp        # all three
-scripts/apply.sh upstream-32bdc3a /path/to/llama.cpp 02     # only 01 and 02
+scripts/apply.sh upstream-18e1bd7 /path/to/llama.cpp        # all three
+scripts/apply.sh upstream-18e1bd7 /path/to/llama.cpp 02     # only 01 and 02
 scripts/verify.sh /path/to/llama.cpp
 ```
 
@@ -89,8 +89,8 @@ The working method is to carry the tree, not the diff:
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp work && cd work
-git checkout 32bdc3a
-../scripts/apply.sh upstream-32bdc3a .
+git checkout 18e1bd7
+../scripts/apply.sh upstream-18e1bd7 .
 git add -A && git commit -m "patched base"
 git rebase <newer-commit>                    # resolve there, where you have context
 ```
@@ -111,6 +111,36 @@ checkpoint after it is written, so the port itself was mechanical — dereferenc
 one through `make_shared`. What changed is ownership: a checkpoint handed to the RAM tier or to
 the disk writer lives as long as any of them still holds it, and it is no longer a second copy.
 The writer's bound of one state in flight still holds; it now holds references.
+
+The 2026-12 rebase onto `18e1bd7` (1171 commits) met upstream's own answers to several things
+the series does, and in each case the series now builds on upstream's piece instead of beside it:
+
+- **Slot scheduler** (#32154): `server_prompt` and `server_prompt_cache` moved to
+  `server-slot-sched.{h,cpp}`, `get_available_slot()` became `slot_sched.select()`. With
+  `--slot-evict-policy lru` the series uses `select()` as is. The cost picker is
+  `pick_slot_cost()`; it returns a `server_slot_plan` and does no cache work of its own, that
+  stays in `update_prompt_cache()`. The RAM tier's `evict_oldest()` is upstream's `pop_oldest()`
+  now; with `--snapshot-path` it keeps the evicted entry for the write-back instead of saving it.
+- **Disk cache** (#32303): `--cache-disk` and `--snapshot-path` both put states on disk and do
+  not know each other's files. With both set the server warns and drops `--cache-disk`. The
+  snapshot seed now comes from upstream's `llama_state_seq_compat_id()` (target and draft) instead
+  of the binary's address, mtime and build info.
+- **Min-step thinning** (#34101): upstream thins old checkpoints by `--checkpoint-min-step`. A
+  position a hint pinned, or a planned stop wants, is exempt; otherwise the thinning removes
+  exactly the checkpoints the probe placed.
+- **Stateless checkpoints**: an entry with an empty state (a model with partial removal) is not
+  a restore source in `select_checkpoints()`, is not written to a slot save, and a restore of one
+  truncates instead of loading.
+- **KV preemption** (#33562): the cost picker returns no slot while any slot is
+  `SLOT_STATE_PREEMPTED`, and patch 02's prompt order puts a preempted slot first - it was
+  generating.
+- **Shared prompt across slots** (#32358): a `--kv-share-min` merge marks both slots
+  `shares_cells`, so upstream's donor logic sees the shared cells.
+- **Per-request media marker** (#33555): the probe and the hint resolver get the request's marker,
+  not the process-wide one.
+
+New in the same round: Anthropic `cache_control` breakpoints on `/v1/messages` become hints (see
+the RUNBOOK, hint channel), and the response carries `cache_creation_input_tokens`.
 
 Then regenerate the series against the new base. The simplest way is to carry the stages as a
 stack of commits on the old base — stage 1 = 01, stage 2 = 01+02, then the full tree — and
@@ -242,9 +272,11 @@ vocabulary size, `llama_model_desc`. Both `snapshot_hash()` and `snapshot_lookup
 use the seeded basis; seeding one and not the other makes every written file invisible to
 the lookup, silently.
 
-**Markers are stripped unconditionally**, including one with a wrong secret. Stripping only
-on a valid secret means a mismatch leaks a marker into the prompt the model sees, which is
-both a correctness and a prompt-injection problem.
+**Only proven markers are stripped**: the activation in the system prompt, and a marker in a
+user message when the request is activated *and* the secret matches. Everything else stays in
+the text as it arrived. Stripping every marker would hand an attacker a text transformation
+that runs after any upstream inspection (see the RUNBOOK, hint channel). A `cache_control`
+breakpoint is not a marker: it is an API field, nothing is stripped, and it needs no secret.
 
 **The echo policy is read from the *last* assistant message**, not the first — a harness
 may switch policy mid-conversation, and the `mixed` shape in the bed does.

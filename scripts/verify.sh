@@ -23,7 +23,8 @@ check "divergence probe"         "$C" 'probe_at\|ckpt_probe'                    
 check "hint channel"             "$TREE/tools/server/server-analyzer.h" 'llama-snap'      3
 check "request telemetry"        "$C" 'telemetry_file'                                     4
 check "RAM tier -> disk tier"    "$C" 'snapshot_writeback'                                4
-check "RAM tier carries session" "$TREE/tools/server/server-task.cpp" 'evict_oldest'      3
+check "RAM tier carries session" "$TREE/tools/server/server-slot-sched.h" 'session'      3
+check "cache_control hints"      "$TREE/tools/server/server-chat.cpp" 'cache_breakpoints'  2
 [ -f "$TREE/tools/server/tests-snap/suite.py" ] \
     && printf "  %-34s present\n" "test bed" \
     || printf "  %-34s MISSING\n" "test bed"

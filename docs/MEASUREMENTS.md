@@ -549,6 +549,30 @@ After the fix, on Qwen 3.8 27B, the same tests as for the tiers above:
 The cascade 01, 01+02, 01+02+03 applies to a pristine `32bdc3a` and every step compiles; the
 regenerated series reproduces the reference tree bit for bit.
 
+## Rebase onto master `18e1bd7` (2026-12-20)
+
+Five weeks of master, 1171 commits. Upstream now has its own slot scheduler, a disk cache and
+KV preemption; what the series does with them is in [DEVELOPMENT.md](DEVELOPMENT.md#rebasing-onto-a-newer-llamacpp).
+Measured on Qwen4-35B-A3B (UD-IQ4_XS, hybrid: 30 Gated-DeltaNet + 10 attention layers), CPU only,
+i5-12500T:
+
+| test | result |
+|---|---|
+| `vision-test.py` | 0 findings - 780 of 797 and 3 699 of 3 716 tokens restored after a restart, 17 recomputed |
+| `tier-test.py` | 0 findings - refused -> disk 1 232 / 1 261; RAM 1 232 / 1 261; written back 1 242 / 1 268; shutdown 1 245 / 1 270 and 1 257 / 1 286 |
+| test bed (native / last / last-query / preserve / strip) | 6 / 3 / 3 / 3 / 3 findings |
+| `cache_control` on `/v1/messages` | a 1h breakpoint on the system prompt wrote 900 tokens (78.4 MB); a new conversation behind it, in either slot, loaded it in 32-42 ms |
+
+Every bed finding costs one or two tokens of prefill. `wrapped-hint` (all templates, 3 each):
+the hinted checkpoint sits one token before the divergence, which is the deliberate seam back-off.
+The check asks for the exact position and is skipped on a global-attention model, so a hybrid
+model is the first to reach it. `last-only` and `mixed` (native template, 3): Qwen4 renders a
+turn whose reasoning was dropped as an empty `<think></think>`, so the opening tag is still
+shared and the prompts part one token after the probe's range.
+
+The cascade 01, 01+02, 01+02+03 applies to a pristine `18e1bd7` and every step compiles; the
+regenerated series reproduces the reference tree bit for bit.
+
 ## Reproducing any of this
 
 Every number above comes from `--telemetry-file`. Turn it on, run your own traffic, and

@@ -146,6 +146,25 @@ A hint names a position in **characters**; a checkpoint lives at a token boundar
 token spanning the seam depends on what follows it, which is the part not yet written. So a
 hint is treated as an upper bound and backs off one token.
 
+#### Anthropic `cache_control`
+
+On `/v1/messages`, a `cache_control` breakpoint is a hint too. It is an API field, not text,
+so it needs no activation and no secret, and nothing is stripped. The position is the end of
+the marked block:
+
+| breakpoint | becomes |
+|---|---|
+| `{"type": "ephemeral"}` or `"ttl": "5m"` | `ckpt`: a pinned checkpoint in the slot |
+| `"ttl": "1h"` | `snap`: a file on disk; a `ckpt` without `--snapshot-path` or below `--snapshot-min-tokens` |
+| on a `text` block or a `tool_result` | the end of its text |
+| on `system` or `tools` | the start of the first conversation message - where two conversations behind the same preamble part. Several of them are one position; the longest ttl wins |
+| on `image`, `tool_use`, `thinking` | refused, with the reason in the log: the block has no text position |
+
+`usage` reports what the server did with them: `cache_read_input_tokens` is what came from a
+slot, checkpoint or file, and `cache_creation_input_tokens` the tokens up to the deepest
+breakpoint that was honoured, minus that. A breakpoint that was dropped created nothing and is
+not counted. Both are in `message_start` for a streamed response.
+
 ### Telemetry
 
 | Flag | Default | |

@@ -1,6 +1,6 @@
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -1058,6 +1058,17 @@
+@@ -1043,6 +1043,17 @@
              head_cur = 0;
          }
  
@@ -18,7 +18,7 @@
          if (n_tokens > cells.size()) {
              LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
              return { };
-@@ -2603,11 +2614,46 @@
+@@ -2765,11 +2776,46 @@
                  }
              }
          } else {

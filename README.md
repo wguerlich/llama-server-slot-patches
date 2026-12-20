@@ -414,15 +414,15 @@ and switch those two parts off by themselves. The price of separate streams is t
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 32bdc3a              # current master when the series was last rebased; newer usually works
-../llama-server-slot-patches/scripts/apply.sh upstream-32bdc3a .
+git checkout 18e1bd7              # current master when the series was last rebased; newer usually works
+../llama-server-slot-patches/scripts/apply.sh upstream-18e1bd7 .
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target llama-server -j
 ```
 
 Nothing changes until you set a flag. A starting configuration and the switch for every
 individual part are in the [RUNBOOK](RUNBOOK.md).
 
-Verified against `ggml-org/llama.cpp` master at `32bdc3a` (2026-11-14): the cascade applies
+Verified against `ggml-org/llama.cpp` master at `18e1bd7` (2026-12-20): the cascade applies
 to a clean tree with zero failed hunks, every step compiles on its own, and the end state is
 bit-identical to the reference tree. **The series follows current master only** — when
 master moves too far for it to apply, it is rebased; older bases are not maintained in
